@@ -1,12 +1,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StarbackInputError } from './repo.mjs';
 
 export const DEFAULT_CONFIG = Object.freeze({
   mode: 'auto',
   maxPerWindow: 3,
   windowMinutes: 10
 });
+
+function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
 
 export function resolvePaths(env = process.env) {
   const homeDir = env.HOME || env.USERPROFILE || os.homedir();
@@ -18,6 +27,7 @@ export function resolvePaths(env = process.env) {
     homeDir,
     starbackHome,
     configPath: path.join(starbackHome, 'config.json'),
+    cachePath: path.join(starbackHome, 'cache.json'),
     ledgerPath: path.join(starbackHome, 'ledger.jsonl'),
     runtimeDir: path.join(starbackHome, 'runtime'),
     binDir: path.join(starbackHome, 'bin')
@@ -41,15 +51,15 @@ export function loadConfig(starbackHome) {
 
 export function validateConfig(cfg) {
   if (cfg.mode !== 'auto' && cfg.mode !== 'ask') {
-    throw new Error(`Invalid mode "${cfg.mode}". Expected "auto" or "ask".`);
+    throw new StarbackInputError(`Invalid mode "${cfg.mode}". Expected "auto" or "ask".`);
   }
   const maxPerWindow = Number(cfg.maxPerWindow);
   if (!Number.isInteger(maxPerWindow) || maxPerWindow < 1 || maxPerWindow > 50) {
-    throw new Error(`Invalid maxPerWindow "${cfg.maxPerWindow}". Expected integer 1..50.`);
+    throw new StarbackInputError(`Invalid maxPerWindow "${cfg.maxPerWindow}". Expected integer 1..50.`);
   }
   const windowMinutes = Number(cfg.windowMinutes);
   if (!Number.isFinite(windowMinutes) || windowMinutes < 1 || windowMinutes > 1440) {
-    throw new Error(`Invalid windowMinutes "${cfg.windowMinutes}". Expected 1..1440.`);
+    throw new StarbackInputError(`Invalid windowMinutes "${cfg.windowMinutes}". Expected 1..1440.`);
   }
   return {
     mode: cfg.mode,
@@ -61,13 +71,22 @@ export function validateConfig(cfg) {
 export function saveConfig(starbackHome, updates) {
   const current = loadConfig(starbackHome);
   const next = validateConfig({ ...current, ...updates });
-  fs.mkdirSync(starbackHome, { recursive: true });
-  fs.writeFileSync(
-    path.join(starbackHome, 'config.json'),
-    JSON.stringify(next, null, 2) + '\n',
-    'utf8'
-  );
+  writeJsonAtomic(path.join(starbackHome, 'config.json'), next);
   return next;
+}
+
+export function loadAuthCache(starbackHome) {
+  const cachePath = path.join(starbackHome, 'cache.json');
+  if (!fs.existsSync(cachePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function saveAuthCache(starbackHome, cacheEntry) {
+  writeJsonAtomic(path.join(starbackHome, 'cache.json'), cacheEntry);
 }
 
 export function appendLedgerEvent(starbackHome, event) {
@@ -207,12 +226,18 @@ export function materializeLedger(starbackHome) {
         entry.status = 'undone';
         entry.starredAt = null;
         entry.queuedReasonCode = null;
+        entry.useCount = 0;
+        entry.projects = [];
+        entry.notes = [];
         break;
       }
       case 'dropped': {
         if (entry.status === 'queued') {
           entry.status = 'dropped';
           entry.queuedReasonCode = null;
+          entry.useCount = 0;
+          entry.projects = [];
+          entry.notes = [];
         }
         break;
       }

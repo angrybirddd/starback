@@ -21,7 +21,7 @@ Today, **AI agents read open source on our behalf in the background**. They extr
 **Starback** closes the gratitude loop:
 - **Always-on habit, not a forgotten tool**: One command injects a tiny (~60-token) habit rule + `SKILL.md` across **Claude Code, OpenAI Codex, Cursor, Google Antigravity, Gemini CLI, Windsurf, OpenCode, and Cline**.
 - **Your real GitHub identity, never bots**: Reuses your local `gh` CLI login (or `GITHUB_TOKEN`). Every star represents a real developer whose real project benefited.
-- **0 runtime dependencies**: Pure Node.js (`>=18`) built-ins, `< 20 KB`, auditable in 5 minutes.
+- **0 runtime dependencies**: Pure Node.js (`>=18`) built-ins, `< 25 KB`, auditable in 5 minutes.
 - **Local knowledge ledger**: Automatically records *which repo helped which of your projects and why* in `~/.starback/ledger.jsonl`—never polluting your project's `git status`.
 
 ---

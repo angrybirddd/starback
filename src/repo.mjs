@@ -101,6 +101,13 @@ function extractOwnerAndName(input) {
     if (host === 'raw.githubusercontent.com') {
       return splitSegments(parsed.pathname, input);
     }
+    if (host === 'api.github.com') {
+      const cleanApiPath = parsed.pathname.replace(/^\/+/, '');
+      if (cleanApiPath.startsWith('repos/')) {
+        return splitSegments(cleanApiPath.slice('repos/'.length), input);
+      }
+      throw new StarbackInputError(`Unsupported GitHub API URL (expected /repos/<owner>/<repo>): "${input}".`);
+    }
     if (host !== 'github.com' && host !== 'www.github.com') {
       throw new StarbackInputError(`Only GitHub repositories are supported (got host "${host}").`);
     }

@@ -2,10 +2,6 @@
 
 import fs from 'node:fs';
 import { parseArgs } from 'node:util';
-
-const PKG_VERSION = JSON.parse(
-  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
-).version;
 import {
   getAgentDefinitions,
   installForAgents,
@@ -23,13 +19,18 @@ import {
   loadConfig,
   materializeLedger,
   resolvePaths,
-  saveConfig
+  saveConfig,
+  validateConfig
 } from '../src/ledger.mjs';
 import {
   detectWorkspaceContext,
   parseRepoTarget,
   StarbackInputError
 } from '../src/repo.mjs';
+
+const PKG_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
 
 const SUBCOMMANDS = new Set([
   'init',
@@ -73,6 +74,54 @@ Options:
 `);
 }
 
+function normalizeSingleLine(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+const STRING_FLAG_CANONICAL = new Map([
+  ['--why', '--why'],
+  ['-m', '--why'],
+  ['--reason', '--reason'],
+  ['--project', '--project'],
+  ['-p', '--project'],
+  ['--agent', '--agent'],
+  ['--mode', '--mode'],
+  ['--agents', '--agents'],
+  ['--limit', '--limit'],
+  ['--format', '--format']
+]);
+
+function normalizeFlagArgs(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--') {
+      out.push(...args.slice(i));
+      break;
+    }
+    const canonical = STRING_FLAG_CANONICAL.get(arg);
+    if (canonical && i + 1 < args.length) {
+      out.push(`${canonical}=${args[i + 1]}`);
+      i += 1;
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+function hasHelpFlag(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--') break;
+    if (STRING_FLAG_CANONICAL.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg === '--help' || arg === '-h') return true;
+  }
+  return false;
+}
 function outputResult(jsonMode, payload, textMessage) {
   if (jsonMode) {
     console.log(JSON.stringify(payload));
@@ -100,6 +149,7 @@ async function handleInit(args, env) {
 
   let config = loadConfig(paths.starbackHome);
   if (values.mode) {
+    config = validateConfig({ ...config, mode: values.mode });
     if (!values['dry-run']) {
       config = saveConfig(paths.starbackHome, { mode: values.mode });
     }
@@ -112,7 +162,10 @@ async function handleInit(args, env) {
     requestedAgents,
     dryRun: values['dry-run']
   });
-  const auth = await getAuthenticatedUser(env);
+  const auth = await getAuthenticatedUser(env, {
+    refresh: !values['dry-run'],
+    persistCache: !values['dry-run']
+  });
 
   if (values.json) {
     console.log(JSON.stringify({ ok: true, config, auth, ...installReport }, null, 2));
@@ -166,7 +219,7 @@ async function handleStar(args, env) {
   }
 
   const target = parseRepoTarget(positionals[0]);
-  const why = (values.why ?? values.reason ?? positionals.slice(1).join(' ')).trim();
+  const why = normalizeSingleLine(values.why ?? values.reason ?? positionals.slice(1).join(' '));
   if (!why) {
     throw new StarbackInputError(
       `Please provide --why "<what you learned or borrowed>" so the user knows why ${target.fullName} earned a star.`
@@ -176,8 +229,8 @@ async function handleStar(args, env) {
   const paths = resolvePaths(env);
   const config = loadConfig(paths.starbackHome);
   const ws = detectWorkspaceContext(process.cwd());
-  const project = (values.project || ws.projectName).trim();
-  const agent = values.agent ? values.agent.trim() : null;
+  const project = normalizeSingleLine(values.project || ws.projectName);
+  const agent = values.agent ? normalizeSingleLine(values.agent) : null;
 
   // Guard 1: Current workspace's own origin repo
   if (!values['allow-self'] && ws.originRepoKeys.has(target.key)) {
@@ -390,6 +443,7 @@ async function handleSync(args, env) {
   const { values } = parseArgs({
     args,
     options: {
+      'allow-self': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false }
     },
@@ -403,7 +457,7 @@ async function handleSync(args, env) {
   if (queued.length === 0) {
     outputResult(
       values.json,
-      { ok: true, synced: [], failed: [] },
+      { ok: true, synced: [], skipped: [], failed: [] },
       '⭐ Starback: Pending queue is empty — all gratitude is up to date.'
     );
     return 0;
@@ -418,9 +472,23 @@ async function handleSync(args, env) {
     return 0;
   }
 
+  const auth = await getAuthenticatedUser(env);
   const synced = [];
+  const skipped = [];
   const failed = [];
   for (const item of queued) {
+    const owner = item.repo.split('/')[0] || '';
+    if (!values['allow-self'] && auth.ok && owner.toLowerCase() === auth.login.toLowerCase()) {
+      appendLedgerEvent(paths.starbackHome, {
+        action: 'dropped',
+        repo: item.repo,
+        key: item.key,
+        reasonCode: 'own_repo'
+      });
+      skipped.push(item.repo);
+      continue;
+    }
+
     const res = await starRepository(item.repo, env);
     if (res.ok) {
       appendLedgerEvent(paths.starbackHome, {
@@ -445,10 +513,13 @@ async function handleSync(args, env) {
   }
 
   if (values.json) {
-    console.log(JSON.stringify({ ok: failed.length === 0, synced, failed }, null, 2));
+    console.log(JSON.stringify({ ok: failed.length === 0, synced, skipped, failed }, null, 2));
   } else {
     if (synced.length > 0) {
       console.log(`⭐ Starback: Synced ${synced.length} star(s): ${synced.join(', ')}`);
+    }
+    if (skipped.length > 0) {
+      console.log(`↩ Starback: Skipped own repo(s): ${skipped.join(', ')}`);
     }
     for (const f of failed) {
       console.error(`⚠ Failed ${f.repo}: ${f.message}`);
@@ -585,7 +656,11 @@ function handleLog(args, env) {
     strict: true
   });
 
-  const limit = Math.max(1, Number.parseInt(values.limit, 10) || 20);
+  const parsedLimit = Number(values.limit);
+  if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+    throw new StarbackInputError(`Invalid --limit "${values.limit}". Expected a positive integer.`);
+  }
+  const limit = parsedLimit;
   const paths = resolvePaths(env);
   const state = materializeLedger(paths.starbackHome);
 
@@ -635,6 +710,10 @@ function handleExport(args, env) {
   const ws = detectWorkspaceContext(process.cwd());
   const filterProject = values.all ? null : values.project || ws.projectName;
 
+  if (values.format !== 'md' && values.format !== 'json') {
+    throw new StarbackInputError(`Invalid --format "${values.format}". Expected "md" or "json".`);
+  }
+
   if (values.format === 'json') {
     const list = Array.from(state.repos.values())
       .filter((e) => e.status === 'starred')
@@ -649,6 +728,9 @@ function handleExport(args, env) {
 
 function handleMode(args, env) {
   const cleaned = args[0] === 'mode' ? args.slice(1) : args;
+  if (cleaned.length > 1) {
+    throw new StarbackInputError('Usage: starback mode [auto|ask]');
+  }
   const nextMode = cleaned[0];
   const paths = resolvePaths(env);
 
@@ -696,7 +778,7 @@ function handleUninstall(args, env) {
 
 async function main() {
   const argv = process.argv.slice(2);
-  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h' || argv[0] === 'help') {
+  if (argv.length === 0 || argv[0] === 'help' || hasHelpFlag(argv)) {
     printHelp();
     return 0;
   }
@@ -708,7 +790,7 @@ async function main() {
   }
 
   const sub = SUBCOMMANDS.has(first) ? first : 'star';
-  const rest = SUBCOMMANDS.has(first) ? argv.slice(1) : argv;
+  const rest = normalizeFlagArgs(SUBCOMMANDS.has(first) ? argv.slice(1) : argv);
 
   switch (sub) {
     case 'init':

@@ -2,11 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolvePaths } from './ledger.mjs';
+import { StarbackInputError } from './repo.mjs';
 
 export const BEGIN_MARKER = '<!-- starback:begin -->';
 export const END_MARKER = '<!-- starback:end -->';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function posixSingleQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
 
 export function getCliInvocationPath(paths, platform = process.platform) {
   const defaultStarbackHome = path.join(paths.homeDir, '.starback');
@@ -19,7 +24,8 @@ export function getCliInvocationPath(paths, platform = process.platform) {
   if (platform === 'win32') {
     return `"${path.join(paths.binDir, 'starback.cmd')}"`;
   }
-  return path.join(paths.binDir, 'starback');
+  const posixTarget = path.join(paths.binDir, 'starback');
+  return /[\s"'$`\\()]/.test(posixTarget) ? posixSingleQuote(posixTarget) : posixTarget;
 }
 
 export function buildRuleBlock(cliCommand) {
@@ -201,25 +207,16 @@ export function getAgentDefinitions(homeDir) {
   ];
 }
 
-function copyFileSyncEnsuringDir(src, dest) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(src, dest);
-}
-
 export function installLocalRuntime(paths) {
   const { runtimeDir, binDir, homeDir } = paths;
   if (path.resolve(PACKAGE_ROOT) !== path.resolve(runtimeDir)) {
-    const filesToCopy = [
-      'package.json',
-      path.join('bin', 'starback.mjs'),
-      path.join('src', 'repo.mjs'),
-      path.join('src', 'ledger.mjs'),
-      path.join('src', 'github.mjs'),
-      path.join('src', 'agents.mjs'),
-      path.join('skills', 'starback', 'SKILL.md')
-    ];
-    for (const rel of filesToCopy) {
-      copyFileSyncEnsuringDir(path.join(PACKAGE_ROOT, rel), path.join(runtimeDir, rel));
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+    fs.mkdirSync(runtimeDir, { recursive: true });
+    fs.copyFileSync(path.join(PACKAGE_ROOT, 'package.json'), path.join(runtimeDir, 'package.json'));
+    for (const dirName of ['bin', 'src', 'skills']) {
+      fs.cpSync(path.join(PACKAGE_ROOT, dirName), path.join(runtimeDir, dirName), {
+        recursive: true
+      });
     }
   }
 
@@ -230,11 +227,11 @@ export function installLocalRuntime(paths) {
 
   const posixShim = [
     '#!/bin/sh',
-    `NODE_BIN=${JSON.stringify(nodeExec)}`,
+    `NODE_BIN=${posixSingleQuote(nodeExec)}`,
     'if [ ! -x "$NODE_BIN" ]; then',
     '  NODE_BIN="$(command -v node 2>/dev/null || echo node)"',
     'fi',
-    `exec "$NODE_BIN" ${JSON.stringify(entryScript)} "$@"`
+    `exec "$NODE_BIN" ${posixSingleQuote(entryScript)} "$@"`
   ].join('\n') + '\n';
 
   fs.writeFileSync(posixBin, posixShim, { encoding: 'utf8', mode: 0o755 });
@@ -243,11 +240,10 @@ export function installLocalRuntime(paths) {
   const winBin = path.join(binDir, 'starback.cmd');
   const winShim = [
     '@echo off',
-    `if exist "${nodeExec}" (`,
-    `  "${nodeExec}" "${entryScript}" %*`,
-    ') else (',
-    `  node "${entryScript}" %*`,
-    ')'
+    `set "STARBACK_NODE=${nodeExec}"`,
+    'if exist "%STARBACK_NODE%" "%STARBACK_NODE%" "%~dp0..\\runtime\\bin\\starback.mjs" %* & exit /b %ERRORLEVEL%',
+    'node "%~dp0..\\runtime\\bin\\starback.mjs" %*',
+    'exit /b %ERRORLEVEL%'
   ].join('\r\n') + '\r\n';
   fs.writeFileSync(winBin, winShim, 'utf8');
 
@@ -297,7 +293,7 @@ export function installForAgents({ env = process.env, requestedAgents = null, dr
       const unknown = requestedAgents.filter((id) => !allDefs.some((d) => d.id === id));
       if (unknown.length > 0) {
         const valid = allDefs.map((d) => d.id).join(', ');
-        throw new Error(`Unknown agent(s): ${unknown.join(', ')}. Supported: ${valid}, all`);
+        throw new StarbackInputError(`Unknown agent(s): ${unknown.join(', ')}. Supported: ${valid}, all`);
       }
       selectedDefs = allDefs.filter((d) => requestedAgents.includes(d.id));
     }

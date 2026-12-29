@@ -127,9 +127,14 @@ test('parseRepoTarget handles diverse GitHub inputs and rejects invalid/reserved
     parseRepoTarget('https://raw.githubusercontent.com/oven-sh/bun/main/README.md').fullName,
     'oven-sh/bun'
   );
+  assert.equal(
+    parseRepoTarget('https://api.github.com/repos/sindresorhus/ky/contents/source/index.ts').fullName,
+    'sindresorhus/ky'
+  );
   assert.equal(parseRepoTarget('git@github.com:vitejs/vite.git').fullName, 'vitejs/vite');
 
-  // Falsification: reserved routes, gists, non-GitHub hosts, traversal
+  // Falsification: reserved routes, non-repo API routes, gists, non-GitHub hosts, traversal
+  assert.throws(() => parseRepoTarget('https://api.github.com/users/sindresorhus'), StarbackInputError);
   assert.throws(() => parseRepoTarget('https://github.com/topics/typescript'), StarbackInputError);
   assert.throws(() => parseRepoTarget('https://github.com/orgs/openai/repositories'), StarbackInputError);
   assert.throws(() => parseRepoTarget('https://github.com/settings/tokens'), StarbackInputError);
@@ -399,6 +404,88 @@ test('native GITHUB_TOKEN fallback works without gh binary', async () => {
     assert.equal(putReq.contentLength, '0');
   } finally {
     server.close();
+    sb.cleanup();
+  }
+});
+
+test('deep review regressions: undo/drop purge stale notes, sync blocks own_repo, auth cache cuts /user calls, dry-run writes 0 files, spaces/parens paths & fail-fast CLI validation', () => {
+  const sb = makeSandbox();
+  try {
+    // 1. init --dry-run must write ZERO files to STARBACK_HOME
+    const dryInit = sb.runCli(['init', '--dry-run']);
+    assert.equal(dryInit.status, 0, dryInit.stderr);
+    assert.match(dryInit.stdout, /dry-run — no files written/);
+    assert.equal(fs.existsSync(sb.starbackHome), false, 'dry-run must not create STARBACK_HOME');
+
+    // 2. Subcommand --help / -h works without throwing, while "-h" inside --why value is NOT hijacked
+    assert.equal(sb.runCli(['init', '--help']).status, 0);
+    assert.equal(sb.runCli(['sync', '-h']).status, 0);
+    const whyWithDashH = sb.runCli(['org/cli-tool', '--why', '-h']);
+    assert.equal(whyWithDashH.status, 0);
+    assert.match(whyWithDashH.stdout, /Starred org\/cli-tool/);
+
+    // 3. Auth cache: dryInit (#1, uncached) + whyWithDashH (#2, cached) = 2 /user calls; next star must hit cache (0 new /user calls)
+    const userCallsBefore = sb.readGhCalls().filter((c) => c.args.at(-1) === '/user').length;
+    assert.equal(userCallsBefore, 2);
+    const cachedStar = sb.runCli(['org/second-tool', '--why', 'Line one\n   Line two']);
+    assert.equal(cachedStar.status, 0);
+    const userCallsAfter = sb.readGhCalls().filter((c) => c.args.at(-1) === '/user').length;
+    assert.equal(userCallsAfter, 2, 'Cached GitHub login should avoid redundant GET /user calls');
+
+    // Verify multiline --why was normalized to single line
+    const expSingleLine = sb.runCli(['export']).stdout;
+    assert.match(expSingleLine, /org\/second-tool.*— Line one Line two/);
+
+    // 4. Undo purges revoked notes/count so future --force star starts clean
+    assert.equal(sb.runCli(['undo', 'org/second-tool']).status, 0);
+    assert.equal(
+      sb.runCli(['org/second-tool', '--why', 'Fresh reason', '--project', 'fresh-proj', '--force']).status,
+      0
+    );
+    const oldProjExport = sb.runCli(['export', '--project', 'demo-app']).stdout;
+    assert.doesNotMatch(oldProjExport, /second-tool/, 'Undone project note must not leak after re-star');
+    const freshExport = sb.runCli(['export', '--project', 'fresh-proj']).stdout;
+    assert.match(freshExport, /Fresh reason/);
+    assert.doesNotMatch(freshExport, /Line one/);
+
+    // 5. Offline ask-mode queue of own repo (alice/my-private) is skipped & dropped during online sync
+    assert.equal(sb.runCli(['mode', 'ask']).status, 0);
+    const offlineOwnQueue = sb.runCli(['alice/my-private', '--why', 'Queued while offline'], {
+      MOCK_GH_MODE: 'offline'
+    });
+    assert.equal(offlineOwnQueue.status, 0);
+    assert.match(offlineOwnQueue.stdout, /Queued alice\/my-private/);
+
+    const syncOwn = sb.runCli(['sync']);
+    assert.equal(syncOwn.status, 0);
+    assert.match(syncOwn.stdout, /Skipped own repo\(s\): alice\/my-private/);
+    const putToOwn = sb.readGhCalls().filter(
+      (c) => c.args.includes('PUT') && c.args.at(-1) === '/user/starred/alice/my-private'
+    );
+    assert.equal(putToOwn.length, 0, 'sync must never star user own repo');
+
+    // 6. STARBACK_HOME containing spaces and parentheses installs & executes cleanly
+    const trickyHome = path.join(sb.root, 'dir with (spaces)', 'sb-home');
+    const initTricky = sb.runCli(['init', '--agents', 'codex'], { STARBACK_HOME: trickyHome });
+    assert.equal(initTricky.status, 0, initTricky.stderr);
+    const trickyShim = path.join(trickyHome, 'bin', 'starback');
+    const shimVersion = spawnSync(trickyShim, ['--version'], { encoding: 'utf8' });
+    assert.equal(shimVersion.status, 0, shimVersion.stderr);
+    assert.equal(shimVersion.stdout.trim(), '0.1.0');
+
+    // 7. Fail-fast exit code 2 on invalid CLI flags/values
+    for (const badArgs of [
+      ['mode', 'bogus'],
+      ['log', '--limit', '0'],
+      ['log', '--limit', 'abc'],
+      ['export', '--format', 'xml'],
+      ['init', '--agents', 'nonexistent']
+    ]) {
+      const badRes = sb.runCli(badArgs);
+      assert.equal(badRes.status, 2, `Expected exit 2 for ${badArgs.join(' ')}`);
+      assert.match(badRes.stderr, /Starback error:/);
+    }
+  } finally {
     sb.cleanup();
   }
 });

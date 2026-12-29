@@ -1,7 +1,14 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { loadAuthCache, resolvePaths, saveAuthCache } from './ledger.mjs';
+
+const PKG_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+).version;
+const AUTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 function isExecutable(filePath) {
   try {
@@ -118,7 +125,7 @@ async function callViaToken(token, method, endpoint, env) {
   const headers = {
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${token}`,
-    'User-Agent': 'starback-cli/0.1.0',
+    'User-Agent': `starback-cli/${PKG_VERSION}`,
     'X-GitHub-Api-Version': '2022-11-28'
   };
   if (method === 'PUT') {
@@ -213,7 +220,45 @@ export async function unstarRepository(fullName, env = process.env) {
   return requestGitHub('DELETE', `/user/starred/${fullName}`, env);
 }
 
-export async function getAuthenticatedUser(env = process.env) {
+function computeAuthFingerprint(env) {
+  const ghBin = resolveGhBinary(env) || 'none';
+  const token =
+    env.STARBACK_DISABLE_TOKEN_FALLBACK === '1'
+      ? ''
+      : env.GITHUB_TOKEN || env.GH_TOKEN || '';
+  const apiUrl = env.STARBACK_GITHUB_API_URL || '';
+  return crypto
+    .createHash('sha256')
+    .update(`${ghBin}|${apiUrl}|${token}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+export async function getAuthenticatedUser(
+  env = process.env,
+  { refresh = false, persistCache = true } = {}
+) {
+  const paths = resolvePaths(env);
+  const bypassCache =
+    refresh ||
+    Boolean(env.MOCK_GH_USER) ||
+    Boolean(env.MOCK_GH_MODE && env.MOCK_GH_MODE !== 'ok');
+  const fingerprint = computeAuthFingerprint(env);
+
+  if (!bypassCache) {
+    const cached = loadAuthCache(paths.starbackHome);
+    if (
+      cached &&
+      cached.fingerprint === fingerprint &&
+      typeof cached.login === 'string' &&
+      cached.login &&
+      Number.isFinite(cached.cachedAt) &&
+      Date.now() - cached.cachedAt < AUTH_CACHE_TTL_MS
+    ) {
+      return { ok: true, login: cached.login, via: cached.via || 'cache' };
+    }
+  }
+
   const res = await requestGitHub('GET', '/user', env);
   if (!res.ok) {
     return { ok: false, login: null, via: null, message: res.message };
@@ -221,7 +266,20 @@ export async function getAuthenticatedUser(env = process.env) {
   try {
     const data = JSON.parse(res.stdout);
     if (data && typeof data.login === 'string' && data.login.trim()) {
-      return { ok: true, login: data.login.trim(), via: res.via };
+      const login = data.login.trim();
+      if (!bypassCache && persistCache) {
+        try {
+          saveAuthCache(paths.starbackHome, {
+            login,
+            via: res.via,
+            fingerprint,
+            cachedAt: Date.now()
+          });
+        } catch {
+          // Non-fatal if home directory is read-only
+        }
+      }
+      return { ok: true, login, via: res.via };
     }
   } catch {
     // Fall through
