@@ -1,0 +1,49 @@
+{
+  "name": "star-back",
+  "version": "0.1.0",
+  "description": "Teach every AI coding agent a good habit: when open-source code or ideas on GitHub help solve your task, star the repo back.",
+  "type": "module",
+  "license": "MIT",
+  "author": "angrybirddd",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/angrybirddd/starback.git"
+  },
+  "homepage": "https://github.com/angrybirddd/starback#readme",
+  "bugs": {
+    "url": "https://github.com/angrybirddd/starback/issues"
+  },
+  "bin": {
+    "starback": "./bin/starback.mjs",
+    "star-back": "./bin/starback.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "skills/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "skill",
+    "github",
+    "star",
+    "open-source",
+    "attribution",
+    "gratitude",
+    "claude-code",
+    "codex",
+    "cursor",
+    "antigravity",
+    "mcp"
+  ]
+}
