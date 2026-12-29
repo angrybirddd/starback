@@ -54,7 +54,7 @@ export function buildCursorMdcContent(cliCommand) {
 export function buildSkillContent(cliCommand) {
   const templatePath = path.join(PACKAGE_ROOT, 'skills', 'starback', 'SKILL.md');
   const raw = fs.readFileSync(templatePath, 'utf8');
-  return raw.replaceAll('npx -y star-back', cliCommand);
+  return raw.replaceAll('npx -y github:angrybirddd/starback', cliCommand);
 }
 
 export function upsertMarkedBlock(existingContent, blockContent) {

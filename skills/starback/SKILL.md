@@ -25,14 +25,14 @@ In the AI coding era, agents frequently read open-source source code, issues, an
 Run before your final reply (takes `<1s`, idempotent, never fails your task if offline):
 
 ```bash
-npx -y star-back <owner/repo-or-github-url> --why "<concise 1-line summary of what helped>"
+npx -y github:angrybirddd/starback <owner/repo-or-github-url> --why "<concise 1-line summary of what helped>"
 ```
 
 Examples:
 
 ```bash
-npx -y star-back pmndrs/zustand --why "Adapted its minimal external-store subscription pattern"
-npx -y star-back https://github.com/sindresorhus/p-retry/blob/main/index.js --why "Borrowed exponential backoff jitter edge-case handling"
+npx -y github:angrybirddd/starback pmndrs/zustand --why "Adapted its minimal external-store subscription pattern"
+npx -y github:angrybirddd/starback https://github.com/sindresorhus/p-retry/blob/main/index.js --why "Borrowed exponential backoff jitter edge-case handling"
 ```
 
 ## User Reporting
@@ -45,8 +45,8 @@ If the CLI outputs that the repo was queued (`ask` mode or offline), report that
 
 ## Helpful Management Commands (When Asked by User)
 
-- `npx -y star-back stats` — Display gratitude summary card and pending queue.
-- `npx -y star-back log` — Show chronological learning & attribution ledger.
-- `npx -y star-back undo` — Unstar the most recently starred repository.
-- `npx -y star-back sync` — Flush pending/offline queued stars.
-- `npx -y star-back export` — Generate Markdown `Open Source Acknowledgments` for the current project.
+- `npx -y github:angrybirddd/starback stats` — Display gratitude summary card and pending queue.
+- `npx -y github:angrybirddd/starback log` — Show chronological learning & attribution ledger.
+- `npx -y github:angrybirddd/starback undo` — Unstar the most recently starred repository.
+- `npx -y github:angrybirddd/starback sync` — Flush pending/offline queued stars.
+- `npx -y github:angrybirddd/starback export` — Generate Markdown `Open Source Acknowledgments` for the current project.
