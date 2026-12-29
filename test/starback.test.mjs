@@ -14,17 +14,43 @@ import {
   buildCodexExecRules,
   buildRuleBlock,
   END_MARKER,
+  getAgentDefinitions,
   getCliInvocationPath,
+  isStarbackClaudePermissionEntry,
+  uninstallFromAgents,
   upsertMarkedBlock
 } from '../src/agents.mjs';
-import { classifyFailureText } from '../src/github.mjs';
-import { resolvePaths, safeRealpath } from '../src/ledger.mjs';
+import {
+  classifyFailureText,
+  computeAuthFingerprint,
+  resolveGhBinary,
+  resolveGithubHostname
+} from '../src/github.mjs';
+import { materializeLedger, resolvePaths, safeRealpath } from '../src/ledger.mjs';
 import { detectWorkspaceContext, parseRepoTarget, StarbackInputError } from '../src/repo.mjs';
 
 const execFileAsync = promisify(execFile);
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_PATH = path.join(PROJECT_ROOT, 'bin', 'starback.mjs');
+
+const SANDBOX_SCRUB_ENV_UPPER = new Set([
+  'STARBACK_HOME',
+  'STARBACK_AGENT_HOME',
+  'STARBACK_GH_BIN',
+  'STARBACK_GITHUB_API_URL',
+  'STARBACK_GITHUB_HOSTNAME',
+  'STARBACK_DISABLE_TOKEN_FALLBACK',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'GH_HOST',
+  'GH_CONFIG_DIR',
+  'XDG_CONFIG_HOME',
+  'MOCK_GH_LOG',
+  'MOCK_GH_STATE',
+  'MOCK_GH_MODE',
+  'MOCK_GH_USER'
+]);
 
 function makeSandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'starback-test-'));
@@ -203,7 +229,7 @@ process.exit(0);
   const winGhPath = path.join(mockBinDir, 'gh.cmd');
   fs.writeFileSync(
     winGhPath,
-    `@echo off\r\n"${process.execPath}" "${mockGhCore}" %*\r\nexit /b\r\n`,
+    `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${process.execPath}" "${mockGhCore}" %*\r\n`,
     'utf8'
   );
 
@@ -223,14 +249,15 @@ process.exit(0);
     );
   };
 
-  const runCli = (cliArgs, extraEnv = {}, cwd = workspaceDir) => {
-    if (extraEnv.MOCK_GH_USER) {
-      setGhUser(extraEnv.MOCK_GH_USER);
-    } else if (extraEnv.MOCK_GH_MODE && extraEnv.MOCK_GH_MODE !== 'ok') {
-      setGhUser(`mode-${extraEnv.MOCK_GH_MODE}`);
+  const buildEnv = (extraEnv = {}) => {
+    const cleanBase = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!SANDBOX_SCRUB_ENV_UPPER.has(k.toUpperCase())) {
+        cleanBase[k] = v;
+      }
     }
-    const env = {
-      ...process.env,
+    return {
+      ...cleanBase,
       HOME: homeDir,
       USERPROFILE: homeDir,
       GH_CONFIG_DIR: ghConfigDir,
@@ -241,6 +268,15 @@ process.exit(0);
       MOCK_GH_STATE: ghStatePath,
       ...extraEnv
     };
+  };
+
+  const runCli = (cliArgs, extraEnv = {}, cwd = workspaceDir) => {
+    if (extraEnv.MOCK_GH_USER) {
+      setGhUser(extraEnv.MOCK_GH_USER);
+    } else if (extraEnv.MOCK_GH_MODE && extraEnv.MOCK_GH_MODE !== 'ok') {
+      setGhUser(`mode-${extraEnv.MOCK_GH_MODE}`);
+    }
+    const env = buildEnv(extraEnv);
     return spawnSync(process.execPath, [CLI_PATH, ...cliArgs], {
       cwd,
       env,
@@ -269,6 +305,7 @@ process.exit(0);
     ghConfigDir,
     workspaceDir,
     ghScriptPath,
+    buildEnv,
     updateGhState,
     setGhUser,
     runCli,
@@ -520,42 +557,28 @@ test('multi-AI init & uninstall: idempotent injection, exact byte preservation o
       process.platform === 'win32'
         ? path.join(sb.starbackHome, 'bin', 'starback.cmd')
         : path.join(sb.starbackHome, 'bin', 'starback');
+    const shimEnv = sb.buildEnv();
     const shimRes =
       process.platform === 'win32'
         ? spawnSync(
             process.env.ComSpec || 'cmd.exe',
             [
               '/d',
+              '/v:off',
               '/s',
               '/c',
               `""${installedShim}" "colinhacks/zod" "--why" "Schema inference trick!""`
             ],
             {
               cwd: sb.workspaceDir,
-              env: {
-                ...process.env,
-                HOME: sb.homeDir,
-                USERPROFILE: sb.homeDir,
-                GH_CONFIG_DIR: sb.ghConfigDir,
-                STARBACK_HOME: sb.starbackHome,
-                STARBACK_GH_BIN: sb.ghScriptPath,
-                MOCK_GH_STATE: path.join(sb.root, 'gh-state.json')
-              },
+              env: shimEnv,
               encoding: 'utf8',
               windowsVerbatimArguments: true
             }
           )
         : spawnSync(installedShim, ['colinhacks/zod', '--why', 'Schema inference trick!'], {
             cwd: sb.workspaceDir,
-            env: {
-              ...process.env,
-              HOME: sb.homeDir,
-              USERPROFILE: sb.homeDir,
-              GH_CONFIG_DIR: sb.ghConfigDir,
-              STARBACK_HOME: sb.starbackHome,
-              STARBACK_GH_BIN: sb.ghScriptPath,
-              MOCK_GH_STATE: path.join(sb.root, 'gh-state.json')
-            },
+            env: shimEnv,
             encoding: 'utf8'
           });
     assert.equal(shimRes.status, 0, shimRes.stderr);
@@ -635,21 +658,22 @@ test('native GITHUB_TOKEN fallback works without gh binary', async () => {
   const { port } = server.address();
 
   try {
+    const tokenEnv = sb.buildEnv({
+      STARBACK_GH_BIN: 'none',
+      STARBACK_DISABLE_TOKEN_FALLBACK: '0',
+      GITHUB_TOKEN: 'ghp_test_token_123',
+      STARBACK_GITHUB_API_URL: `http://127.0.0.1:${port}`
+    });
+    if (process.platform === 'win32') {
+      delete tokenEnv.STARBACK_GITHUB_API_URL;
+      tokenEnv.starback_github_api_url = `http://127.0.0.1:${port}`;
+    }
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
       [CLI_PATH, 'tj/commander.js', '--why', 'Option parsing reference'],
       {
         cwd: sb.workspaceDir,
-        env: {
-          ...process.env,
-          HOME: sb.homeDir,
-          USERPROFILE: sb.homeDir,
-          STARBACK_HOME: sb.starbackHome,
-          STARBACK_GH_BIN: 'none',
-          STARBACK_DISABLE_TOKEN_FALLBACK: '0',
-          GITHUB_TOKEN: 'ghp_test_token_123',
-          STARBACK_GITHUB_API_URL: `http://127.0.0.1:${port}`
-        }
+        env: tokenEnv
       }
     );
     assert.equal(stderr, '');
@@ -734,14 +758,21 @@ test('deep review regressions: undo/drop purge stale notes, sync blocks own_repo
       const trickyWinShim = path.join(trickyHome, 'bin', 'starback.cmd');
       const shimVersion = spawnSync(
         process.env.ComSpec || 'cmd.exe',
-        ['/d', '/s', '/c', `""${trickyWinShim}" "--version""`],
-        { encoding: 'utf8', windowsVerbatimArguments: true }
+        ['/d', '/v:off', '/s', '/c', `""${trickyWinShim}" "--version""`],
+        {
+          env: sb.buildEnv({ STARBACK_HOME: trickyHome }),
+          encoding: 'utf8',
+          windowsVerbatimArguments: true
+        }
       );
       assert.equal(shimVersion.status, 0, shimVersion.stderr);
       assert.equal(shimVersion.stdout.trim(), '0.2.0');
     } else {
       const trickyShim = path.join(trickyHome, 'bin', 'starback');
-      const shimVersion = spawnSync(trickyShim, ['--version'], { encoding: 'utf8' });
+      const shimVersion = spawnSync(trickyShim, ['--version'], {
+        env: sb.buildEnv({ STARBACK_HOME: trickyHome }),
+        encoding: 'utf8'
+      });
       assert.equal(shimVersion.status, 0, shimVersion.stderr);
       assert.equal(shimVersion.stdout.trim(), '0.2.0');
     }
@@ -774,7 +805,7 @@ test('deep review regressions: undo/drop purge stale notes, sync blocks own_repo
 test('P0-1 Windows paths, cross-shell invocation, starback.cmd exit-code safety, and ~/.local/bin symlink ownership', () => {
   const sb = makeSandbox();
   try {
-    // 1. win32 prioritizes USERPROFILE over Git Bash HOME
+    // 1. win32 prioritizes USERPROFILE over Git Bash HOME and uses target platform path module
     const winPaths = resolvePaths(
       {
         HOME: '/c/msys64/home/alice',
@@ -783,6 +814,146 @@ test('P0-1 Windows paths, cross-shell invocation, starback.cmd exit-code safety,
       'win32'
     );
     assert.equal(winPaths.systemHome, 'C:\\Users\\Alice');
+    assert.equal(winPaths.starbackHome, 'C:\\Users\\Alice\\.starback');
+    assert.equal(winPaths.binDir, 'C:\\Users\\Alice\\.starback\\bin');
+
+    const linuxCustomPaths = resolvePaths(
+      {
+        HOME: '/home/alice',
+        STARBACK_HOME: '/opt/starback'
+      },
+      'linux'
+    );
+    assert.equal(linuxCustomPaths.starbackHome, '/opt/starback');
+    assert.equal(linuxCustomPaths.homeDir, '/opt/starback/agent-home');
+    assert.equal(linuxCustomPaths.binDir, '/opt/starback/bin');
+
+    const winCodexRules = buildCodexExecRules(winPaths, 'win32');
+    assert.ok(winCodexRules.includes('pattern = ["C:\\\\Users\\\\Alice\\\\.starback\\\\bin\\\\starback.cmd"]'));
+    assert.ok(winCodexRules.includes('pattern = ["C:/Users/Alice/.starback/bin/starback.cmd"]'));
+    const winClaudePatterns = buildClaudeAllowPatterns(winPaths, 'win32');
+    assert.ok(winClaudePatterns.includes('Bash(~/.starback/bin/starback *)'));
+
+    const linuxAgentDefs = getAgentDefinitions('/home/alice', 'linux');
+    assert.equal(
+      linuxAgentDefs.find((d) => d.id === 'codex').ruleTarget.path,
+      '/home/alice/.codex/AGENTS.md'
+    );
+    const winAgentDefs = getAgentDefinitions('C:\\Users\\Alice', 'win32');
+    assert.equal(
+      winAgentDefs.find((d) => d.id === 'codex').ruleTarget.path,
+      'C:\\Users\\Alice\\.codex\\AGENTS.md'
+    );
+
+    assert.notEqual(
+      computeAuthFingerprint({ USERPROFILE: 'C:\\Users\\Alice', github_token: 'tok_a' }, 'win32'),
+      computeAuthFingerprint({ USERPROFILE: 'C:\\Users\\Alice', github_token: 'tok_b' }, 'win32'),
+      'Windows env lookup must handle mixed/lowercase env var keys on plain objects'
+    );
+    assert.equal(
+      resolveGithubHostname({ starback_github_hostname: 'ghe.example.com' }, 'win32'),
+      'ghe.example.com',
+      'resolveGithubHostname must honor case-insensitive env lookup on win32'
+    );
+
+    // Empty env cross-platform fallback must never leak host os.homedir() path separators
+    const emptyLinuxPaths = resolvePaths({}, 'linux');
+    assert.equal(emptyLinuxPaths.starbackHome.includes('\\'), false);
+    const emptyWinPaths = resolvePaths({}, 'win32');
+    assert.equal(emptyWinPaths.starbackHome.includes('/'), false);
+
+    // Windows case-insensitive Claude permission matching when STARBACK_HOME drive/dir casing changes (C: vs c:)
+    const lowerWinCustomPaths = resolvePaths(
+      {
+        USERPROFILE: 'C:\\Users\\Alice',
+        STARBACK_HOME: 'c:\\custom\\sb-home',
+        STARBACK_AGENT_HOME: 'c:\\users\\alice'
+      },
+      'win32'
+    );
+    assert.equal(
+      isStarbackClaudePermissionEntry(
+        'Bash(node "C:/Custom/SB-Home/runtime/bin/starback.mjs" *)',
+        lowerWinCustomPaths,
+        'win32'
+      ),
+      true,
+      'win32 permission matcher must handle drive-letter & directory case differences'
+    );
+    assert.equal(
+      isStarbackClaudePermissionEntry(
+        'Bash("C:/Custom/SB-Home/bin/starback.cmd" *)',
+        lowerWinCustomPaths,
+        'win32'
+      ),
+      true
+    );
+    assert.equal(
+      isStarbackClaudePermissionEntry('Bash(git status)', lowerWinCustomPaths, 'win32'),
+      false
+    );
+
+    if (process.platform === 'win32') {
+      assert.equal(
+        resolveGhBinary(
+          { Path: `${sb.root};${path.dirname(sb.ghScriptPath)}`, USERPROFILE: sb.homeDir },
+          'win32'
+        ),
+        sb.ghScriptPath
+      );
+
+      // Quoted Windows PATH entries & gh.bat resolution on real win32 filesystem
+      const quotedBinDir = path.join(sb.root, 'Program Files (Quoted)', 'GitHub CLI');
+      fs.mkdirSync(quotedBinDir, { recursive: true });
+      const fakeGhBat = path.join(quotedBinDir, 'gh.bat');
+      fs.writeFileSync(fakeGhBat, '@echo off\r\n', 'utf8');
+      assert.equal(
+        resolveGhBinary(
+          {
+            Path: `"${quotedBinDir}";C:\\Windows\\system32`,
+            USERPROFILE: 'C:\\Users\\NonExistent'
+          },
+          'win32'
+        ),
+        fakeGhBat
+      );
+
+      // Full filesystem uninstall on win32 with mismatched STARBACK_HOME casing
+      const winCaseAgentHome = path.join(sb.root, 'win-case-agent');
+      const winCaseClaudeSettings = path.join(winCaseAgentHome, '.claude', 'settings.json');
+      fs.mkdirSync(path.dirname(winCaseClaudeSettings), { recursive: true });
+      const upperCustomSb = path.join(sb.root, 'Custom', 'SB-Home').replaceAll('\\', '/');
+      const lowerCustomSb = path.join(sb.root, 'custom', 'sb-home');
+      fs.writeFileSync(
+        winCaseClaudeSettings,
+        JSON.stringify(
+          {
+            model: 'sonnet',
+            permissions: {
+              allow: [
+                'Bash(git status)',
+                `Bash(node "${upperCustomSb}/runtime/bin/starback.mjs" *)`,
+                `Bash("${upperCustomSb}/bin/starback.cmd" *)`
+              ]
+            }
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+      uninstallFromAgents({
+        env: {
+          STARBACK_HOME: lowerCustomSb,
+          STARBACK_AGENT_HOME: winCaseAgentHome
+        },
+        platform: 'win32'
+      });
+      assert.deepEqual(
+        JSON.parse(fs.readFileSync(winCaseClaudeSettings, 'utf8')).permissions.allow,
+        ['Bash(git status)']
+      );
+    }
 
     // 2. Cross-shell Windows invocation avoids %USERPROFILE%, $env:USERPROFILE, and PowerShell '&'
     const winInvocation = getCliInvocationPath(
@@ -800,11 +971,34 @@ test('P0-1 Windows paths, cross-shell invocation, starback.cmd exit-code safety,
     );
     assert.doesNotMatch(winInvocation, /%USERPROFILE%|\$env:/);
 
-    // 3. starback.cmd uses multi-line bare `exit /b` without `%ERRORLEVEL%` or `EnableDelayedExpansion`
+    // 3. starback.cmd ends with top-level node execution (npm.cmd pattern: no bare `exit /b` that resets
+    //    `cmd.exe /c` exit code to 0, no `%ERRORLEVEL%`, and no `EnableDelayedExpansion`)
     assert.equal(sb.runCli(['init', '--agents', 'codex']).status, 0);
-    const cmdContent = fs.readFileSync(path.join(sb.starbackHome, 'bin', 'starback.cmd'), 'utf8');
-    assert.match(cmdContent, /if exist "%STARBACK_NODE%" \(\r\n  "%STARBACK_NODE%" "%~dp0\.\.\\runtime\\bin\\starback\.mjs" %\*\r\n  exit \/b\r\n\)/);
-    assert.doesNotMatch(cmdContent, /%ERRORLEVEL%|EnableDelayedExpansion/i);
+    const winShimPath = path.join(sb.starbackHome, 'bin', 'starback.cmd');
+    const cmdContent = fs.readFileSync(winShimPath, 'utf8');
+    assert.match(
+      cmdContent,
+      /if not exist "%STARBACK_NODE%" \(\r\n  set "STARBACK_NODE=node"\r\n\)\r\n"%STARBACK_NODE%" "%~dp0\.\.\\runtime\\bin\\starback\.mjs" %\*\r\n$/
+    );
+    assert.doesNotMatch(cmdContent, /\bexit\s+\/b\b|%ERRORLEVEL%|EnableDelayedExpansion/i);
+
+    if (process.platform === 'win32') {
+      const badShimExit = spawnSync(
+        process.env.ComSpec || 'cmd.exe',
+        ['/d', '/v:off', '/s', '/c', `""${winShimPath}" "pmndrs/zustand""`],
+        {
+          cwd: sb.workspaceDir,
+          env: sb.buildEnv(),
+          encoding: 'utf8',
+          windowsVerbatimArguments: true
+        }
+      );
+      assert.equal(
+        badShimExit.status,
+        2,
+        'starback.cmd invoked via cmd.exe /c must propagate non-zero exit code 2'
+      );
+    }
 
     // 4. ~/.local/bin/starback symlink rebuild & uninstall consistency with custom STARBACK_HOME + STARBACK_AGENT_HOME
     if (process.platform !== 'win32') {
@@ -1370,10 +1564,15 @@ test('review regressions: Codex tree-sitter-bash safe command words, rename queu
     };
     const standardPosixCmd = getCliInvocationPath(standardPosixPaths, 'darwin');
     assert.equal(standardPosixCmd, '/Users/alice/.starback/bin/starback');
+    assert.equal(
+      getCliInvocationPath(standardPosixPaths, 'linux'),
+      '/Users/alice/.starback/bin/starback'
+    );
     assert.doesNotMatch(standardPosixCmd, /~/, 'POSIX invocation must not use tilde that breaks Codex bash.rs');
-    const codexRulesPosix = buildCodexExecRules(standardPosixPaths, 'darwin');
+    const codexRulesPosix = buildCodexExecRules(standardPosixPaths, 'linux');
     assert.ok(codexRulesPosix.includes('pattern = ["/Users/alice/.starback/bin/starback"]'));
-    const claudePatternsPosix = buildClaudeAllowPatterns(standardPosixPaths, 'darwin');
+    assert.ok(codexRulesPosix.includes('pattern = ["~/.starback/bin/starback"]'));
+    const claudePatternsPosix = buildClaudeAllowPatterns(standardPosixPaths, 'linux');
     assert.ok(claudePatternsPosix.includes('Bash(~/.starback/bin/starback *)'));
     assert.ok(claudePatternsPosix.includes('Bash(/Users/alice/.starback/bin/starback *)'));
 
@@ -1493,6 +1692,19 @@ test('review regressions: Codex tree-sitter-bash safe command words, rename queu
       1,
       'Expired 401 env token should only fail once per CLI process before native gh takes over'
     );
+
+    // 7. Key-only ledger events (without `repo` field) materialize `entry.repo` from `key` so `sync` never crashes
+    const keyOnlyHome = path.join(sb.root, 'key-only-sb');
+    fs.mkdirSync(keyOnlyHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(keyOnlyHome, 'ledger.jsonl'),
+      JSON.stringify({ action: 'queued', key: 'colinhacks/zod', why: 'Key-only event' }) + '\n',
+      'utf8'
+    );
+    assert.equal(materializeLedger(keyOnlyHome).repos.get('colinhacks/zod').repo, 'colinhacks/zod');
+    const syncKeyOnly = sb.runCli(['sync'], { STARBACK_HOME: keyOnlyHome });
+    assert.equal(syncKeyOnly.status, 0, syncKeyOnly.stderr);
+    assert.match(syncKeyOnly.stdout, /Synced 1 star\(s\): colinhacks\/zod/);
   } finally {
     sb.cleanup();
   }

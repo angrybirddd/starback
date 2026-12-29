@@ -62,6 +62,18 @@ function writeJsonAtomic(filePath, data, { privateFile = true } = {}) {
   }
 }
 
+function getEnvVar(env, key, platform = process.platform) {
+  if (!env) return undefined;
+  if (env[key] !== undefined) return env[key];
+  if (platform === 'win32') {
+    const upper = key.toUpperCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === upper && v !== undefined) return v;
+    }
+  }
+  return undefined;
+}
+
 export function safeRealpath(targetPath) {
   const resolved = path.resolve(targetPath);
   const tail = [];
@@ -80,34 +92,63 @@ export function safeRealpath(targetPath) {
   }
 }
 
+export function isSamePath(pathA, pathB, platform = process.platform) {
+  if (platform === process.platform) {
+    const realA = safeRealpath(pathA);
+    const realB = safeRealpath(pathB);
+    return platform === 'win32'
+      ? realA.toLowerCase() === realB.toLowerCase()
+      : realA === realB;
+  }
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const normA = p.resolve(pathA);
+  const normB = p.resolve(pathB);
+  return platform === 'win32'
+    ? normA.toLowerCase() === normB.toLowerCase()
+    : normA === normB;
+}
+
 export function resolvePaths(env = process.env, platform = process.platform) {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const userProfile = getEnvVar(env, 'USERPROFILE', platform);
+  const home = getEnvVar(env, 'HOME', platform);
+  const starbackHomeEnv = getEnvVar(env, 'STARBACK_HOME', platform);
+  const agentHomeEnv = getEnvVar(env, 'STARBACK_AGENT_HOME', platform);
+
+  const fallbackHome =
+    platform === process.platform
+      ? os.homedir()
+      : platform === 'win32'
+        ? 'C:\\Users\\Default'
+        : '/home/default';
+
   const systemHome =
     platform === 'win32'
-      ? env.USERPROFILE || os.homedir()
-      : env.HOME || env.USERPROFILE || os.homedir();
+      ? userProfile || fallbackHome
+      : home || userProfile || fallbackHome;
 
-  const defaultStarbackHome = path.join(systemHome, '.starback');
+  const defaultStarbackHome = p.join(systemHome, '.starback');
 
   let starbackHome;
-  if (env.STARBACK_HOME) {
-    starbackHome = path.resolve(env.STARBACK_HOME);
-  } else if (env.STARBACK_AGENT_HOME) {
-    starbackHome = path.join(path.resolve(env.STARBACK_AGENT_HOME), '.starback');
+  if (starbackHomeEnv) {
+    starbackHome = p.resolve(starbackHomeEnv);
+  } else if (agentHomeEnv) {
+    starbackHome = p.join(p.resolve(agentHomeEnv), '.starback');
   } else {
     starbackHome = defaultStarbackHome;
   }
 
   let homeDir;
-  if (env.STARBACK_AGENT_HOME) {
-    homeDir = path.resolve(env.STARBACK_AGENT_HOME);
+  if (agentHomeEnv) {
+    homeDir = p.resolve(agentHomeEnv);
   } else if (
-    env.STARBACK_HOME &&
-    safeRealpath(starbackHome) !== safeRealpath(defaultStarbackHome)
+    starbackHomeEnv &&
+    !isSamePath(starbackHome, defaultStarbackHome, platform)
   ) {
     // Isolate AI agent config writes inside STARBACK_HOME when a custom
     // STARBACK_HOME is set without an explicit STARBACK_AGENT_HOME, preventing
     // accidental pollution of real user home agent configs or ~/.local/bin.
-    homeDir = path.join(starbackHome, 'agent-home');
+    homeDir = p.join(starbackHome, 'agent-home');
   } else {
     homeDir = systemHome;
   }
@@ -116,11 +157,11 @@ export function resolvePaths(env = process.env, platform = process.platform) {
     homeDir,
     systemHome,
     starbackHome,
-    configPath: path.join(starbackHome, 'config.json'),
-    cachePath: path.join(starbackHome, 'cache.json'),
-    ledgerPath: path.join(starbackHome, 'ledger.jsonl'),
-    runtimeDir: path.join(starbackHome, 'runtime'),
-    binDir: path.join(starbackHome, 'bin')
+    configPath: p.join(starbackHome, 'config.json'),
+    cachePath: p.join(starbackHome, 'cache.json'),
+    ledgerPath: p.join(starbackHome, 'ledger.jsonl'),
+    runtimeDir: p.join(starbackHome, 'runtime'),
+    binDir: p.join(starbackHome, 'bin')
   };
 }
 
@@ -380,7 +421,7 @@ export function materializeLedger(starbackHome, options = {}) {
     if (!entry) {
       entry = {
         key,
-        repo: ev.repo,
+        repo: ev.repo || rawKey,
         status: 'unknown', // 'starred' | 'queued' | 'undone' | 'dropped'
         useCount: 0,
         firstSeenAt: ev.ts,

@@ -209,7 +209,7 @@ function resolveMainRepoProjectName(cwd) {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 1500
+      timeout: 5000
     }).trim();
     if (commonDirRaw) {
       const resolvedCommon = path.resolve(cwd, commonDirRaw);
@@ -230,7 +230,7 @@ function resolveMainRepoProjectName(cwd) {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 1500
+    timeout: 5000
   }).trim();
   if (topLevel) {
     return path.basename(topLevel);
@@ -253,7 +253,7 @@ export function detectWorkspaceContext(cwd = process.cwd()) {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 1500
+      timeout: 5000
     });
 
     const lines = remoteOut.split(/\r?\n/).filter(Boolean);

@@ -12,6 +12,34 @@ const AUTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const VALID_HOSTNAME_RE = /^[A-Za-z0-9.-]+(?::\d+)?$/;
 const invalidated401EnvTokens = new Set();
 
+function getEnvVar(env, key, platform = process.platform) {
+  if (!env) return undefined;
+  if (env[key] !== undefined) return env[key];
+  if (platform === 'win32') {
+    const upper = key.toUpperCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === upper && v !== undefined) return v;
+    }
+  }
+  return undefined;
+}
+
+function cloneEnvWithoutGithubTokens(env, platform = process.platform) {
+  const copy = { ...env };
+  if (platform === 'win32') {
+    for (const k of Object.keys(copy)) {
+      const upper = k.toUpperCase();
+      if (upper === 'GITHUB_TOKEN' || upper === 'GH_TOKEN') {
+        delete copy[k];
+      }
+    }
+  } else {
+    delete copy.GITHUB_TOKEN;
+    delete copy.GH_TOKEN;
+  }
+  return copy;
+}
+
 function isExecutable(filePath, platform = process.platform) {
   try {
     const stat = fs.statSync(filePath);
@@ -25,34 +53,50 @@ function isExecutable(filePath, platform = process.platform) {
 }
 
 export function resolveGhBinary(env = process.env, platform = process.platform) {
-  if (env.STARBACK_GH_BIN) {
-    if (env.STARBACK_GH_BIN === 'none') return null;
-    return isExecutable(env.STARBACK_GH_BIN, platform) ? env.STARBACK_GH_BIN : null;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const starbackGhBin = getEnvVar(env, 'STARBACK_GH_BIN', platform);
+  if (starbackGhBin) {
+    if (starbackGhBin === 'none') return null;
+    return isExecutable(starbackGhBin, platform) ? starbackGhBin : null;
   }
 
-  const exeNames = platform === 'win32' ? ['gh.exe', 'gh.cmd'] : ['gh'];
-  const pathDirs = (env.PATH || '').split(path.delimiter).filter(Boolean);
+  const exeNames = platform === 'win32' ? ['gh.exe', 'gh.cmd', 'gh.bat'] : ['gh'];
+  const rawPath = getEnvVar(env, 'PATH', platform) || '';
+  const pathDirs = String(rawPath)
+    .split(p.delimiter)
+    .map((dir) => (platform === 'win32' ? dir.trim().replace(/^"+|"+$/g, '') : dir))
+    .filter(Boolean);
   for (const dir of pathDirs) {
     for (const exeName of exeNames) {
-      const candidate = path.join(dir, exeName);
+      const candidate = p.join(dir, exeName);
       if (isExecutable(candidate, platform)) return candidate;
     }
   }
 
+  const userProfile = getEnvVar(env, 'USERPROFILE', platform);
+  const home = getEnvVar(env, 'HOME', platform);
+  const programFiles = getEnvVar(env, 'ProgramFiles', platform);
+  const fallbackHome =
+    platform === process.platform
+      ? os.homedir()
+      : platform === 'win32'
+        ? 'C:\\Users\\Default'
+        : '/home/default';
+
   const homeDir =
     platform === 'win32'
-      ? env.USERPROFILE || os.homedir()
-      : env.HOME || env.USERPROFILE || os.homedir();
+      ? userProfile || fallbackHome
+      : home || userProfile || fallbackHome;
 
   const fallbacks =
     platform === 'win32'
       ? [
-          path.join(homeDir, '.local', 'bin', 'gh.exe'),
-          env.ProgramFiles ? path.join(env.ProgramFiles, 'GitHub CLI', 'gh.exe') : null,
+          p.join(homeDir, '.local', 'bin', 'gh.exe'),
+          programFiles ? p.join(programFiles, 'GitHub CLI', 'gh.exe') : null,
           'C:\\Program Files\\GitHub CLI\\gh.exe'
         ].filter(Boolean)
       : [
-          path.join(homeDir, '.local', 'bin', 'gh'),
+          p.join(homeDir, '.local', 'bin', 'gh'),
           '/opt/homebrew/bin/gh',
           '/usr/local/bin/gh',
           '/usr/bin/gh'
@@ -64,8 +108,9 @@ export function resolveGhBinary(env = process.env, platform = process.platform) 
   return null;
 }
 
-export function resolveGithubHostname(env = process.env) {
-  const raw = String(env.STARBACK_GITHUB_HOSTNAME || 'github.com').trim() || 'github.com';
+export function resolveGithubHostname(env = process.env, platform = process.platform) {
+  const rawHost = getEnvVar(env, 'STARBACK_GITHUB_HOSTNAME', platform);
+  const raw = String(rawHost || 'github.com').trim() || 'github.com';
   if (!VALID_HOSTNAME_RE.test(raw)) {
     return 'github.com';
   }
@@ -138,11 +183,12 @@ export function classifyFailureText(text) {
 
 function spawnGhProcess(ghBin, ghArgs, env) {
   if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(ghBin)) {
-    const comspec = env.ComSpec || process.env.ComSpec || 'cmd.exe';
+    const comspec =
+      getEnvVar(env, 'ComSpec', 'win32') || process.env.ComSpec || 'cmd.exe';
     const quoted = [ghBin, ...ghArgs]
       .map((arg) => `"${String(arg).replaceAll('"', '""')}"`)
       .join(' ');
-    return spawnSync(comspec, ['/d', '/s', '/c', `"${quoted}"`], {
+    return spawnSync(comspec, ['/d', '/v:off', '/s', '/c', `"${quoted}"`], {
       encoding: 'utf8',
       env,
       timeout: 15000,
@@ -202,7 +248,8 @@ function callViaGh(ghBin, method, endpoint, env) {
 }
 
 async function callViaToken(token, method, endpoint, env) {
-  const baseUrl = (env.STARBACK_GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+  const configuredApiUrl = getEnvVar(env, 'STARBACK_GITHUB_API_URL');
+  const baseUrl = String(configuredApiUrl || 'https://api.github.com').replace(/\/+$/, '');
   const url = `${baseUrl}${endpoint}`;
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -285,13 +332,15 @@ async function callViaToken(token, method, endpoint, env) {
 
 async function requestGitHub(method, endpoint, env = process.env) {
   const ghBin = resolveGhBinary(env);
-  const rawEnvToken = env.GITHUB_TOKEN || env.GH_TOKEN || null;
-  const tokenFallbackEnabled = env.STARBACK_DISABLE_TOKEN_FALLBACK !== '1';
+  const rawEnvToken =
+    getEnvVar(env, 'GITHUB_TOKEN') || getEnvVar(env, 'GH_TOKEN') || null;
+  const tokenFallbackEnabled =
+    getEnvVar(env, 'STARBACK_DISABLE_TOKEN_FALLBACK') !== '1';
   const token = tokenFallbackEnabled ? rawEnvToken : null;
 
   // When a custom GitHub API base URL is explicitly configured with a token,
   // route directly via fetch so custom/mock endpoints are respected even if `gh` is installed.
-  if (env.STARBACK_GITHUB_API_URL && token) {
+  if (getEnvVar(env, 'STARBACK_GITHUB_API_URL') && token) {
     return callViaToken(token, method, endpoint, env);
   }
 
@@ -302,9 +351,7 @@ async function requestGitHub(method, endpoint, env = process.env) {
       Boolean(rawEnvToken) && invalidated401EnvTokens.has(rawEnvToken);
     let ghEnv = env;
     if ((!tokenFallbackEnabled || bypassKnown401Token) && rawEnvToken) {
-      ghEnv = { ...env };
-      delete ghEnv.GITHUB_TOKEN;
-      delete ghEnv.GH_TOKEN;
+      ghEnv = cloneEnvWithoutGithubTokens(env);
     }
 
     const ghResult = callViaGh(ghBin, method, endpoint, ghEnv);
@@ -324,9 +371,7 @@ async function requestGitHub(method, endpoint, env = process.env) {
       !bypassKnown401Token &&
       (ghResult.kind === 'forbidden' || ghResult.authHint === 'bad_credentials')
     ) {
-      const strippedEnv = { ...env };
-      delete strippedEnv.GITHUB_TOKEN;
-      delete strippedEnv.GH_TOKEN;
+      const strippedEnv = cloneEnvWithoutGithubTokens(env);
       const retryResult = callViaGh(ghBin, method, endpoint, strippedEnv);
       if (
         retryResult.ok ||
@@ -446,28 +491,34 @@ function statSignature(filePath) {
 }
 
 function resolveGhHostsFile(env, systemHome, platform = process.platform) {
-  if (env.GH_CONFIG_DIR) {
-    return path.join(env.GH_CONFIG_DIR, 'hosts.yml');
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  const ghConfigDir = getEnvVar(env, 'GH_CONFIG_DIR', platform);
+  if (ghConfigDir) {
+    return p.join(ghConfigDir, 'hosts.yml');
   }
-  if (platform === 'win32' && env.APPDATA) {
-    return path.join(env.APPDATA, 'GitHub CLI', 'hosts.yml');
+  const appData = getEnvVar(env, 'APPDATA', platform);
+  if (platform === 'win32' && appData) {
+    return p.join(appData, 'GitHub CLI', 'hosts.yml');
   }
-  const xdgConfig = env.XDG_CONFIG_HOME || path.join(systemHome, '.config');
-  return path.join(xdgConfig, 'gh', 'hosts.yml');
+  const xdgConfig =
+    getEnvVar(env, 'XDG_CONFIG_HOME', platform) || p.join(systemHome, '.config');
+  return p.join(xdgConfig, 'gh', 'hosts.yml');
 }
 
-export function computeAuthFingerprint(env = process.env) {
-  const paths = resolvePaths(env);
-  const ghBin = resolveGhBinary(env);
+export function computeAuthFingerprint(env = process.env, platform = process.platform) {
+  const paths = resolvePaths(env, platform);
+  const ghBin = resolveGhBinary(env, platform);
   const ghSig = ghBin ? statSignature(ghBin) : 'none';
-  const hostsFile = resolveGhHostsFile(env, paths.systemHome);
+  const hostsFile = resolveGhHostsFile(env, paths.systemHome, platform);
   const hostsSig = statSignature(hostsFile);
   const token =
-    env.STARBACK_DISABLE_TOKEN_FALLBACK === '1'
+    getEnvVar(env, 'STARBACK_DISABLE_TOKEN_FALLBACK', platform) === '1'
       ? ''
-      : env.GITHUB_TOKEN || env.GH_TOKEN || '';
-  const hostname = resolveGithubHostname(env);
-  const apiUrl = env.STARBACK_GITHUB_API_URL || '';
+      : getEnvVar(env, 'GITHUB_TOKEN', platform) ||
+        getEnvVar(env, 'GH_TOKEN', platform) ||
+        '';
+  const hostname = resolveGithubHostname(env, platform);
+  const apiUrl = getEnvVar(env, 'STARBACK_GITHUB_API_URL', platform) || '';
 
   return crypto
     .createHash('sha256')
