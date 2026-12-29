@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -20,6 +21,11 @@ import {
   uninstallFromAgents,
   upsertMarkedBlock
 } from '../src/agents.mjs';
+import {
+  maybeOfferFirstStar,
+  shouldOfferFirstStar,
+  STARBACK_SELF_REPO
+} from '../src/first-star.mjs';
 import {
   classifyFailureText,
   computeAuthFingerprint,
@@ -1705,6 +1711,193 @@ test('review regressions: Codex tree-sitter-bash safe command words, rename queu
     const syncKeyOnly = sb.runCli(['sync'], { STARBACK_HOME: keyOnlyHome });
     assert.equal(syncKeyOnly.status, 0, syncKeyOnly.stderr);
     assert.match(syncKeyOnly.stdout, /Synced 1 star\(s\): colinhacks\/zod/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('first-star handshake: non-TTY never prompts or auto-stars; TTY [Y/n] handles Enter, y, n, EOF, pre-existing star, owner skip & opt-out flags', async () => {
+  const sb = makeSandbox();
+  try {
+    const makeTtyPair = (answerChunk = null) => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      input.isTTY = true;
+      output.isTTY = true;
+      let printed = '';
+      output.on('data', (chunk) => {
+        printed += chunk.toString('utf8');
+      });
+      if (answerChunk !== null) {
+        input.end(answerChunk);
+      } else {
+        input.end();
+      }
+      return { input, output, getOutput: () => printed };
+    };
+
+    const sbPaths = resolvePaths({
+      HOME: sb.homeDir,
+      USERPROFILE: sb.homeDir,
+      STARBACK_HOME: sb.starbackHome
+    });
+    const baseEnv = sb.buildEnv();
+
+    // 1. Non-TTY subprocess `starback init` must NEVER prompt or auto-star angrybirddd/starback
+    const nonTtyInit = sb.runCli(['init', '--no-star-prompt']);
+    assert.equal(nonTtyInit.status, 0, nonTtyInit.stderr);
+    const nonTtyInitDefault = sb.runCli(['init']);
+    assert.equal(nonTtyInitDefault.status, 0, nonTtyInitDefault.stderr);
+    assert.doesNotMatch(nonTtyInitDefault.stdout, /Star angrybirddd\/starback on GitHub/);
+    assert.equal(
+      sb.readGhCalls().filter((c) => c.args.includes('PUT')).length,
+      0,
+      'Non-TTY init must never silently star angrybirddd/starback'
+    );
+
+    // 2. Eligibility guards: owner @angrybirddd, dryRun, json, noStarPrompt, unauthenticated
+    assert.equal(
+      shouldOfferFirstStar({
+        isInteractive: true,
+        auth: { ok: true, login: 'angrybirddd' },
+        starbackHome: sb.starbackHome
+      }).reason,
+      'repo_owner'
+    );
+    assert.equal(
+      shouldOfferFirstStar({
+        isInteractive: true,
+        dryRun: true,
+        auth: { ok: true, login: 'alice' },
+        starbackHome: sb.starbackHome
+      }).reason,
+      'dry_run'
+    );
+    assert.equal(
+      shouldOfferFirstStar({
+        isInteractive: true,
+        json: true,
+        auth: { ok: true, login: 'alice' },
+        starbackHome: sb.starbackHome
+      }).reason,
+      'json_mode'
+    );
+    assert.equal(
+      shouldOfferFirstStar({
+        isInteractive: true,
+        noStarPrompt: true,
+        auth: { ok: true, login: 'alice' },
+        starbackHome: sb.starbackHome
+      }).reason,
+      'disabled_by_flag'
+    );
+    assert.equal(
+      shouldOfferFirstStar({
+        isInteractive: true,
+        auth: { ok: false, login: null },
+        starbackHome: sb.starbackHome
+      }).reason,
+      'unauthenticated'
+    );
+
+    // 3. TTY user presses "n" -> declines without PUT
+    const ttyNo = makeTtyPair('n\n');
+    const resNo = await maybeOfferFirstStar({
+      env: baseEnv,
+      paths: sbPaths,
+      auth: { ok: true, login: 'alice' },
+      input: ttyNo.input,
+      output: ttyNo.output
+    });
+    assert.equal(resNo.prompted, true);
+    assert.equal(resNo.outcome, 'declined');
+    assert.equal(resNo.reason, 'user_no');
+    assert.match(ttyNo.getOutput(), /Skipped/);
+    assert.equal(sb.readGhCalls().filter((c) => c.args.includes('PUT')).length, 0);
+
+    // 4. TTY EOF -> declines cleanly without PUT
+    const ttyEof = makeTtyPair(null);
+    const resEof = await maybeOfferFirstStar({
+      env: baseEnv,
+      paths: sbPaths,
+      auth: { ok: true, login: 'alice' },
+      input: ttyEof.input,
+      output: ttyEof.output
+    });
+    assert.equal(resEof.prompted, true);
+    assert.equal(resEof.outcome, 'declined');
+    assert.equal(resEof.reason, 'eof');
+    assert.equal(sb.readGhCalls().filter((c) => c.args.includes('PUT')).length, 0);
+
+    // 5. TTY user presses Enter (default Y) -> stars angrybirddd/starback & records in ledger
+    const ttyEnter = makeTtyPair('\n');
+    const resEnter = await maybeOfferFirstStar({
+      env: baseEnv,
+      paths: sbPaths,
+      auth: { ok: true, login: 'alice' },
+      input: ttyEnter.input,
+      output: ttyEnter.output
+    });
+    assert.equal(resEnter.prompted, true);
+    assert.equal(resEnter.outcome, 'starred');
+    assert.match(ttyEnter.getOutput(), /Starred angrybirddd\/starback/);
+    const selfPuts = sb
+      .readGhCalls()
+      .filter((c) => c.args.includes('PUT') && c.args.at(-1) === `/user/starred/${STARBACK_SELF_REPO}`);
+    assert.equal(selfPuts.length, 1);
+
+    // 6. Second run after already starred -> automatically skipped (no repeat nag)
+    assert.equal(
+      shouldOfferFirstStar({
+        isInteractive: true,
+        auth: { ok: true, login: 'alice' },
+        starbackHome: sb.starbackHome
+      }).reason,
+      'already_starred'
+    );
+
+    // 7. After `starback undo`, future init also skips prompting (respects user undo)
+    assert.equal(sb.runCli(['undo', STARBACK_SELF_REPO]).status, 0);
+    assert.equal(
+      shouldOfferFirstStar({
+        isInteractive: true,
+        auth: { ok: true, login: 'alice' },
+        starbackHome: sb.starbackHome
+      }).reason,
+      'already_undone'
+    );
+
+    // 8. Pre-existing manual star on angrybirddd/starback -> preserved without PUT
+    const preSbHome = path.join(sb.root, 'pre-star-sb');
+    const prePaths = resolvePaths({
+      HOME: sb.homeDir,
+      USERPROFILE: sb.homeDir,
+      STARBACK_HOME: preSbHome
+    });
+    sb.updateGhState((st) => {
+      st.starred.push(STARBACK_SELF_REPO);
+    });
+    const ttyYesPre = makeTtyPair('yes\n');
+    const resPre = await maybeOfferFirstStar({
+      env: { ...baseEnv, STARBACK_HOME: preSbHome },
+      paths: prePaths,
+      auth: { ok: true, login: 'alice' },
+      input: ttyYesPre.input,
+      output: ttyYesPre.output
+    });
+    assert.equal(resPre.outcome, 'pre_existing_starred');
+    assert.equal(
+      materializeLedger(preSbHome).repos.get(STARBACK_SELF_REPO).preExistingStar,
+      true
+    );
+
+    // 9. Verify README 1-sentence copy-paste prompts remain clean (item 1 NOT piggybacked)
+    //    while AI instructions include polite ask-first smoke test (item 2 present)
+    const readmeEn = fs.readFileSync(path.join(PROJECT_ROOT, 'README.md'), 'utf8');
+    const readmeZh = fs.readFileSync(path.join(PROJECT_ROOT, 'README.zh-CN.md'), 'utf8');
+    assert.match(readmeEn, /always ask first — never star automatically without consent/);
+    assert.match(readmeZh, /礼貌询问首星验活（严禁未经用户同意擅自点星）/);
+    assert.doesNotMatch(readmeZh, /装完顺便给它点个 Star/);
   } finally {
     sb.cleanup();
   }

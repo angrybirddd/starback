@@ -16,5 +16,5 @@ Use this skill **only** when the user explicitly asks to inspect, sync, undo, ex
 - `npx -y github:angrybirddd/starback undo [owner/repo]` — Undo the most recent active action (unstar on GitHub or remove from queue; preserves pre-existing manual GitHub stars).
 - `npx -y github:angrybirddd/starback export [--project <name>|--all] [--format md|json]` — Export `Open Source Acknowledgments` for the specified or current project.
 - `npx -y github:angrybirddd/starback mode [auto|ask]` — Inspect or switch between `auto` starring and `ask` queue mode.
-- `npx -y github:angrybirddd/starback init [--mode auto|ask] [--agents <list|all>] [--no-permissions]` — Re-run or update agent rules, skills, and execution permissions.
+- `npx -y github:angrybirddd/starback init [--mode auto|ask] [--agents <list|all>] [--no-permissions] [--no-star-prompt]` — Re-run or update agent rules, skills, and execution permissions.
 - `npx -y github:angrybirddd/starback uninstall [--purge]` — Cleanly remove all Starback rules, skills, and execution permission entries (pass `--purge` to also delete `~/.starback`).

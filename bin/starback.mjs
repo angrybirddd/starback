@@ -7,6 +7,7 @@ import {
   installForAgents,
   uninstallFromAgents
 } from '../src/agents.mjs';
+import { maybeOfferFirstStar } from '../src/first-star.mjs';
 import {
   getAuthenticatedUser,
   inspectRepository,
@@ -61,7 +62,7 @@ function printHelp() {
   console.log(`Starback — Open-source gratitude habit for AI coding agents
 
 Usage:
-  starback init [--mode auto|ask] [--agents <list|all>] [--no-permissions]
+  starback init [--mode auto|ask] [--agents <list|all>] [--no-permissions] [--no-star-prompt]
                                                           Install habit & skill into your AI agents
   starback <owner/repo|url> --why "<what helped>"         Star a helpful public GitHub repo (idempotent)
   starback undo [owner/repo]                              Undo the latest active star or queued item
@@ -80,6 +81,7 @@ Options:
   --agent <name>         Optional agent identifier for ledger attribution
   --agents <list|all>    Target specific agents (${SUPPORTED_AGENTS_LIST})
   --no-permissions       Skip writing Codex/Claude execution allow-rules during init
+  --no-star-prompt       Skip the interactive TTY first-star verification prompt during init
   --force                Bypass previously-undone/dropped or window rate guard
   --allow-self           Allow starring repositories owned by your own GitHub account/org
   --json                 Output machine-readable JSON
@@ -241,6 +243,7 @@ async function handleInit(args, env) {
       mode: { type: 'string' },
       agents: { type: 'string' },
       'no-permissions': { type: 'boolean', default: false },
+      'no-star-prompt': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false }
     },
@@ -340,6 +343,16 @@ async function handleInit(args, env) {
   for (const warn of installReport.permissionWarnings) {
     console.error(`  ⚠ ${warn}`);
   }
+
+  await maybeOfferFirstStar({
+    env,
+    paths,
+    auth,
+    dryRun: values['dry-run'],
+    json: values.json,
+    noStarPrompt: values['no-star-prompt'],
+    cliCommand: installReport.cliCommand
+  });
 
   return 0;
 }
