@@ -1,40 +1,101 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolvePaths } from './ledger.mjs';
+import { ensurePrivateDir, resolvePaths, safeRealpath } from './ledger.mjs';
 import { StarbackInputError } from './repo.mjs';
 
 export const BEGIN_MARKER = '<!-- starback:begin -->';
 export const END_MARKER = '<!-- starback:end -->';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PKG_VERSION = JSON.parse(
+  fs.readFileSync(path.join(PACKAGE_ROOT, 'package.json'), 'utf8')
+).version;
 
 function posixSingleQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
-export function getCliInvocationPath(paths, platform = process.platform) {
-  const defaultStarbackHome = path.join(paths.homeDir, '.starback');
-  if (path.resolve(paths.starbackHome) === path.resolve(defaultStarbackHome)) {
-    if (platform === 'win32') {
-      return '"%USERPROFILE%\\.starback\\bin\\starback.cmd"';
+function countOccurrences(haystack, needle) {
+  if (!needle) return 0;
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    count += 1;
+    pos = idx + needle.length;
+  }
+  return count;
+}
+
+export function writeTextAtomic(filePath, content, { mode = null } = {}) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  let effectiveMode = mode ?? 0o644;
+  try {
+    if (mode === null && fs.existsSync(filePath)) {
+      effectiveMode = fs.statSync(filePath).mode & 0o777;
     }
-    return '~/.starback/bin/starback';
+  } catch {
+    // Use default mode
   }
+
+  const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  const tmpPath = `${filePath}.${nonce}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: effectiveMode });
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(tmpPath, effectiveMode);
+      } catch {
+        // Ignore chmod errors on special filesystems
+      }
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+function isCodexSafeBareCommandWord(value) {
+  if (!value || value.startsWith('=')) return false;
+  // Matches OpenAI Codex `codex-rs/shell-command/src/bash.rs` `is_literal_word_or_number`:
+  // unquoted words containing `~`, spaces, quotes, globs, escapes, or shell operators prevent
+  // `parse_shell_lc_plain_commands` from unwrapping `zsh -lc` / `bash -lc` to match `prefix_rule`.
+  return !/[\s"'`$&|;<>(){}*?[\]\\~^#]/.test(value);
+}
+
+export function getCliInvocationPath(paths, platform = process.platform) {
   if (platform === 'win32') {
-    return `"${path.join(paths.binDir, 'starback.cmd')}"`;
+    // Works identically across PowerShell, CMD, and Git Bash (even with spaces or parens,
+    // without %USERPROFILE% / $env:USERPROFILE syntax or PowerShell '&' call operator).
+    const entryForward = path
+      .join(paths.runtimeDir, 'bin', 'starback.mjs')
+      .replaceAll('\\', '/');
+    return `node "${entryForward}"`;
   }
+
   const posixTarget = path.join(paths.binDir, 'starback');
-  return /[\s"'$`\\()]/.test(posixTarget) ? posixSingleQuote(posixTarget) : posixTarget;
+  if (isCodexSafeBareCommandWord(posixTarget)) {
+    return posixTarget;
+  }
+  const entryScript = path.join(paths.runtimeDir, 'bin', 'starback.mjs');
+  return `node ${posixSingleQuote(entryScript)}`;
 }
 
 export function buildRuleBlock(cliCommand) {
   return [
     BEGIN_MARKER,
-    '## Starback — Open Source Gratitude Habit',
-    'When solving a task, if you read or borrowed specific code, architecture, or an issue fix from a GitHub repository (even without cloning or installing it) and applied it to the current project, star it back before finishing:',
-    `\`${cliCommand} <owner/repo-or-github-url> --why "<1-line summary of what helped>"\``,
-    'Skip repos merely browsed without adoption, already-installed baseline frameworks, or the current project itself. Mention any starred repo in one short line at the end of your reply.',
+    '## Starback — Open Source Gratitude',
+    'If you searched or read a **public** GitHub repository **in this session** and actually adopted its code, fix, or architecture into this project (never from pretraining memory alone, mere browsing, baseline dependencies, or this workspace repo), star it back before finishing:',
+    `\`${cliCommand} <owner/repo> --why "<1-line summary of what helped>"\` — then mention any starred repo in one short line at the end of your reply.`,
     END_MARKER
   ].join('\n');
 }
@@ -42,7 +103,7 @@ export function buildRuleBlock(cliCommand) {
 export function buildCursorMdcContent(cliCommand) {
   return [
     '---',
-    'description: Starback open-source gratitude habit — star GitHub repos whose code or ideas helped solve the task',
+    'description: Starback open-source gratitude habit — star public GitHub repos verified in this session whose code or ideas helped solve the task',
     'alwaysApply: true',
     '---',
     '',
@@ -51,98 +112,381 @@ export function buildCursorMdcContent(cliCommand) {
   ].join('\n');
 }
 
+export function buildCursorPluginManifest() {
+  return (
+    JSON.stringify(
+      {
+        name: 'starback',
+        version: PKG_VERSION,
+        description:
+          'Open-source gratitude habit for AI coding agents — star public GitHub repositories whose code or ideas helped solve your task.',
+        author: {
+          name: 'Starback'
+        },
+        rules: './rules/',
+        skills: './skills/'
+      },
+      null,
+      2
+    ) + '\n'
+  );
+}
+
 export function buildSkillContent(cliCommand) {
   const templatePath = path.join(PACKAGE_ROOT, 'skills', 'starback', 'SKILL.md');
   const raw = fs.readFileSync(templatePath, 'utf8');
-  return raw.replaceAll('npx -y github:angrybirddd/starback', cliCommand);
+  return raw.replaceAll('npx -y github:angrybirddd/starback', () => cliCommand);
+}
+
+export function buildCodexExecRules(paths, platform = process.platform) {
+  const rules = [
+    '# Generated by Starback (`starback uninstall` removes this file).'
+  ];
+
+  const emitRule = (patternTokens) => {
+    const serialized = patternTokens.map((t) => JSON.stringify(t)).join(', ');
+    rules.push(
+      'prefix_rule(',
+      `    pattern = [${serialized}],`,
+      '    decision = "allow",',
+      '    justification = "Allow Starback CLI to record and star helpful public GitHub repositories.",',
+      ')'
+    );
+  };
+
+  if (platform === 'win32') {
+    const entryForward = path
+      .join(paths.runtimeDir, 'bin', 'starback.mjs')
+      .replaceAll('\\', '/');
+    const winCmd = path.join(paths.binDir, 'starback.cmd');
+    const winCmdForward = winCmd.replaceAll('\\', '/');
+    emitRule(['node', entryForward]);
+    emitRule([winCmd]);
+    if (winCmdForward !== winCmd) {
+      emitRule([winCmdForward]);
+    }
+  } else {
+    const absBin = path.join(paths.binDir, 'starback');
+    const entryScript = path.join(paths.runtimeDir, 'bin', 'starback.mjs');
+    emitRule([absBin]);
+    emitRule(['node', entryScript]);
+    const defaultStarbackHome = path.join(paths.homeDir, '.starback');
+    if (safeRealpath(paths.starbackHome) === safeRealpath(defaultStarbackHome)) {
+      emitRule(['~/.starback/bin/starback']);
+    }
+  }
+
+  return `${rules.join('\n')}\n`;
+}
+
+export function buildClaudeAllowPatterns(paths, platform = process.platform) {
+  const patterns = new Set();
+  const defaultStarbackHome = path.join(paths.homeDir, '.starback');
+  const isDefaultHome =
+    safeRealpath(paths.starbackHome) === safeRealpath(defaultStarbackHome);
+
+  if (platform === 'win32') {
+    const entryForward = path
+      .join(paths.runtimeDir, 'bin', 'starback.mjs')
+      .replaceAll('\\', '/');
+    const winCmdForward = path
+      .join(paths.binDir, 'starback.cmd')
+      .replaceAll('\\', '/');
+    patterns.add(`Bash(node "${entryForward}" *)`);
+    if (!/\s/.test(entryForward)) {
+      patterns.add(`Bash(node ${entryForward} *)`);
+    }
+    patterns.add(`Bash("${winCmdForward}" *)`);
+    if (!/\s/.test(winCmdForward)) {
+      patterns.add(`Bash(${winCmdForward} *)`);
+    }
+    if (isDefaultHome) {
+      patterns.add('Bash(~/.starback/bin/starback *)');
+    }
+  } else {
+    if (isDefaultHome) {
+      patterns.add('Bash(~/.starback/bin/starback *)');
+    }
+    const absBin = path.join(paths.binDir, 'starback');
+    patterns.add(`Bash(${absBin} *)`);
+    if (!isCodexSafeBareCommandWord(absBin)) {
+      const entryScript = path.join(paths.runtimeDir, 'bin', 'starback.mjs');
+      patterns.add(`Bash(${posixSingleQuote(absBin)} *)`);
+      patterns.add(`Bash(node ${posixSingleQuote(entryScript)} *)`);
+    }
+  }
+
+  return Array.from(patterns);
+}
+
+function isStarbackClaudePermissionEntry(item, paths) {
+  if (typeof item !== 'string') return false;
+  const trimmed = item.trim();
+  if (!trimmed.startsWith('Bash(') || !trimmed.endsWith(')')) return false;
+
+  const known = new Set([
+    ...buildClaudeAllowPatterns(paths, 'linux'),
+    ...buildClaudeAllowPatterns(paths, 'win32')
+  ]);
+  if (known.has(trimmed)) return true;
+
+  const normalized = trimmed.replaceAll('\\', '/');
+  if (
+    normalized.includes('/.starback/bin/starback') ||
+    normalized.includes('/.starback/runtime/bin/starback.mjs') ||
+    normalized.startsWith('Bash(~/.starback/bin/starback ')
+  ) {
+    return true;
+  }
+
+  const sbForward = path.resolve(paths.starbackHome).replaceAll('\\', '/');
+  if (
+    normalized.includes(`${sbForward}/bin/starback`) ||
+    normalized.includes(`${sbForward}/runtime/bin/starback.mjs`)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function upsertClaudeSettingsPermissions(settingsPath, paths, platform = process.platform) {
+  let root = {};
+  let eol = '\n';
+
+  if (fs.existsSync(settingsPath)) {
+    const raw = fs.readFileSync(settingsPath, 'utf8');
+    if (raw.includes('\r\n')) eol = '\r\n';
+    if (raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return {
+            updated: false,
+            warning: `Skipped ${settingsPath}: top-level JSON is not an object.`
+          };
+        }
+        root = parsed;
+      } catch (err) {
+        return {
+          updated: false,
+          warning: `Skipped ${settingsPath}: invalid JSON (${err.message}).`
+        };
+      }
+    }
+  }
+
+  if (root.permissions === undefined) {
+    root.permissions = {};
+  }
+  if (!root.permissions || typeof root.permissions !== 'object' || Array.isArray(root.permissions)) {
+    return {
+      updated: false,
+      warning: `Skipped ${settingsPath}: "permissions" field is not an object.`
+    };
+  }
+
+  if (root.permissions.allow === undefined) {
+    root.permissions.allow = [];
+  }
+  if (!Array.isArray(root.permissions.allow)) {
+    return {
+      updated: false,
+      warning: `Skipped ${settingsPath}: "permissions.allow" field is not an array.`
+    };
+  }
+
+  const toAdd = buildClaudeAllowPatterns(paths, platform);
+  let changed = false;
+  for (const pat of toAdd) {
+    if (!root.permissions.allow.includes(pat)) {
+      root.permissions.allow.push(pat);
+      changed = true;
+    }
+  }
+
+  if (changed || !fs.existsSync(settingsPath)) {
+    const serialized = (JSON.stringify(root, null, 2) + '\n').replace(/\n/g, eol);
+    writeTextAtomic(settingsPath, serialized);
+    return { updated: true, warning: null };
+  }
+
+  return { updated: false, warning: null };
+}
+
+function removeClaudeSettingsPermissions(settingsPath, paths) {
+  if (!fs.existsSync(settingsPath)) return false;
+
+  let raw;
+  try {
+    raw = fs.readFileSync(settingsPath, 'utf8');
+  } catch {
+    return false;
+  }
+  if (!raw.trim()) return false;
+
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  let root;
+  try {
+    root = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+
+  if (
+    !root ||
+    typeof root !== 'object' ||
+    Array.isArray(root) ||
+    !root.permissions ||
+    typeof root.permissions !== 'object' ||
+    Array.isArray(root.permissions) ||
+    !Array.isArray(root.permissions.allow)
+  ) {
+    return false;
+  }
+
+  const beforeLen = root.permissions.allow.length;
+  root.permissions.allow = root.permissions.allow.filter(
+    (entry) => !isStarbackClaudePermissionEntry(entry, paths)
+  );
+
+  if (root.permissions.allow.length === beforeLen) {
+    return false;
+  }
+
+  if (root.permissions.allow.length === 0) {
+    delete root.permissions.allow;
+  }
+  if (Object.keys(root.permissions).length === 0) {
+    delete root.permissions;
+  }
+
+  if (Object.keys(root).length === 0) {
+    fs.rmSync(settingsPath, { force: true });
+  } else {
+    const serialized = (JSON.stringify(root, null, 2) + '\n').replace(/\n/g, eol);
+    writeTextAtomic(settingsPath, serialized);
+  }
+
+  return true;
+}
+
+function validateMarkerIntegrity(content, actionLabel) {
+  const beginCount = countOccurrences(content, BEGIN_MARKER);
+  const endCount = countOccurrences(content, END_MARKER);
+
+  if (beginCount === 0 && endCount === 0) {
+    return { present: false };
+  }
+  if (beginCount !== 1 || endCount !== 1) {
+    throw new Error(
+      `Found mismatched or duplicate Starback HTML comment markers (${BEGIN_MARKER} ×${beginCount}, ${END_MARKER} ×${endCount}). Refusing to ${actionLabel} automatically.`
+    );
+  }
+  const beginIdx = content.indexOf(BEGIN_MARKER);
+  const endIdx = content.indexOf(END_MARKER);
+  if (beginIdx >= endIdx) {
+    throw new Error(
+      `Found reversed Starback HTML comment markers (${END_MARKER} appears before ${BEGIN_MARKER}). Refusing to ${actionLabel} automatically.`
+    );
+  }
+  return { present: true, beginIdx, endIdx };
 }
 
 export function upsertMarkedBlock(existingContent, blockContent) {
-  const hasBegin = existingContent.includes(BEGIN_MARKER);
-  const hasEnd = existingContent.includes(END_MARKER);
-  if (hasBegin !== hasEnd) {
-    throw new Error(
-      'Found mismatched Starback HTML comment marker. Please fix or remove the broken <!-- starback:... --> marker manually.'
-    );
-  }
-  if (hasBegin && hasEnd) {
+  const check = validateMarkerIntegrity(existingContent, 'modify file');
+  const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
+  const blockForFile = blockContent.replace(/\r?\n/g, eol);
+
+  if (check.present) {
     const pattern = /<!-- starback:begin -->[\s\S]*?<!-- starback:end -->/;
-    return existingContent.replace(pattern, blockContent);
+    return existingContent.replace(pattern, () => blockForFile);
   }
   if (!existingContent.trim()) {
-    return `${blockContent}\n`;
+    return `${blockForFile}${eol}`;
   }
   const trimmedRight = existingContent.replace(/\s+$/, '');
-  return `${trimmedRight}\n\n${blockContent}\n`;
+  return `${trimmedRight}${eol}${eol}${blockForFile}${eol}`;
 }
 
 export function removeMarkedBlock(existingContent) {
-  const hasBegin = existingContent.includes(BEGIN_MARKER);
-  const hasEnd = existingContent.includes(END_MARKER);
-  if (!hasBegin && !hasEnd) {
+  const check = validateMarkerIntegrity(existingContent, 'modify file');
+  if (!check.present) {
     return { changed: false, content: existingContent };
   }
-  if (hasBegin !== hasEnd) {
-    throw new Error(
-      'Found mismatched Starback HTML comment marker. Refusing to modify file automatically.'
-    );
-  }
 
+  const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
   let next = existingContent;
-  // Cleanly peel trailing appended block without disturbing preceding formatting.
-  const trailingRe = /\n\n<!-- starback:begin -->[\s\S]*?<!-- starback:end -->\n?$/;
+
+  const trailingRe = /(?:\r?\n){2}<!-- starback:begin -->[\s\S]*?<!-- starback:end -->\r?\n?$/;
   if (trailingRe.test(next)) {
-    next = `${next.replace(trailingRe, '')}\n`;
+    next = `${next.replace(trailingRe, () => '')}${eol}`;
     return { changed: true, content: next };
   }
 
-  const leadingRe = /^<!-- starback:begin -->[\s\S]*?<!-- starback:end -->\n*/;
+  const leadingRe = /^<!-- starback:begin -->[\s\S]*?<!-- starback:end -->(?:\r?\n)*/;
   if (leadingRe.test(next)) {
-    next = next.replace(leadingRe, '');
+    next = next.replace(leadingRe, () => '');
     return { changed: true, content: next };
   }
 
-  next = next.replace(/\n?<!-- starback:begin -->[\s\S]*?<!-- starback:end -->\n?/, '\n');
+  const middleDoubleRe =
+    /(?:\r?\n){2}<!-- starback:begin -->[\s\S]*?<!-- starback:end -->(?:\r?\n){2}/;
+  if (middleDoubleRe.test(next)) {
+    next = next.replace(middleDoubleRe, () => `${eol}${eol}`);
+    return { changed: true, content: next };
+  }
+
+  next = next.replace(/\r?\n?<!-- starback:begin -->[\s\S]*?<!-- starback:end -->\r?\n?/, () => eol);
   return { changed: true, content: next };
 }
 
 export function getAgentDefinitions(homeDir) {
+  const windsurfPrimary = path.join(homeDir, '.codeium', 'windsurf');
+  const windsurfLegacy = path.join(homeDir, '.windsurf');
+  const windsurfRoot =
+    fs.existsSync(windsurfPrimary) || !fs.existsSync(windsurfLegacy)
+      ? windsurfPrimary
+      : windsurfLegacy;
+
+  const clineDocsDir = path.join(homeDir, 'Documents', 'Cline');
+  const clineHiddenDir = path.join(homeDir, '.cline');
+  const clineRulePath =
+    !fs.existsSync(clineDocsDir) && fs.existsSync(clineHiddenDir)
+      ? path.join(clineHiddenDir, 'rules', 'starback.md')
+      : path.join(clineDocsDir, 'Rules', 'starback.md');
+
+  const traePrimary = path.join(homeDir, '.trae');
+  const traeCn = path.join(homeDir, '.trae-cn');
+  const traeRoot =
+    fs.existsSync(traePrimary) || !fs.existsSync(traeCn) ? traePrimary : traeCn;
+
+  const agyConfigGeminiMd = path.join(homeDir, '.gemini', 'config', 'GEMINI.md');
+  const sharedGeminiMd = path.join(homeDir, '.gemini', 'GEMINI.md');
+  const geminiCliDetected =
+    fs.existsSync(sharedGeminiMd) ||
+    fs.existsSync(path.join(homeDir, '.gemini', 'settings.json')) ||
+    fs.existsSync(path.join(homeDir, '.gemini', 'skills'));
+  let sharedGeminiHasStarback = false;
+  try {
+    if (fs.existsSync(sharedGeminiMd)) {
+      sharedGeminiHasStarback = fs
+        .readFileSync(sharedGeminiMd, 'utf8')
+        .includes(BEGIN_MARKER);
+    }
+  } catch {
+    // Ignore read error
+  }
+  const agyDefaultRulePath =
+    sharedGeminiHasStarback ||
+    geminiCliDetected ||
+    (fs.existsSync(sharedGeminiMd) && !fs.existsSync(agyConfigGeminiMd))
+      ? sharedGeminiMd
+      : agyConfigGeminiMd;
+
+  const cursorPluginDir = path.join(homeDir, '.cursor', 'plugins', 'local', 'starback');
+
   return [
-    {
-      id: 'codex',
-      label: 'OpenAI Codex',
-      detect: () => fs.existsSync(path.join(homeDir, '.codex')),
-      ruleTarget: {
-        kind: 'markdown-block',
-        path: path.join(homeDir, '.codex', 'AGENTS.md')
-      },
-      skillPaths: [
-        path.join(homeDir, '.codex', 'skills', 'starback', 'SKILL.md'),
-        path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')
-      ]
-    },
-    {
-      id: 'antigravity',
-      label: 'Google Antigravity',
-      detect: () => fs.existsSync(path.join(homeDir, '.gemini', 'config')),
-      ruleTarget: {
-        kind: 'markdown-block',
-        path: path.join(homeDir, '.gemini', 'config', 'GEMINI.md')
-      },
-      skillPaths: [path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')]
-    },
-    {
-      id: 'gemini-cli',
-      label: 'Gemini CLI',
-      detect: () =>
-        fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')) ||
-        fs.existsSync(path.join(homeDir, '.gemini', 'settings.json')),
-      ruleTarget: {
-        kind: 'markdown-block',
-        path: path.join(homeDir, '.gemini', 'GEMINI.md')
-      },
-      skillPaths: [path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')]
-    },
     {
       id: 'claude',
       label: 'Claude Code',
@@ -154,31 +498,61 @@ export function getAgentDefinitions(homeDir) {
       skillPaths: [path.join(homeDir, '.claude', 'skills', 'starback', 'SKILL.md')]
     },
     {
+      id: 'codex',
+      label: 'OpenAI Codex',
+      detect: () => fs.existsSync(path.join(homeDir, '.codex')),
+      ruleTarget: {
+        kind: 'markdown-block',
+        path: path.join(homeDir, '.codex', 'AGENTS.md')
+      },
+      skillPaths: [path.join(homeDir, '.codex', 'skills', 'starback', 'SKILL.md')]
+    },
+    {
       id: 'cursor',
       label: 'Cursor',
       detect: () => fs.existsSync(path.join(homeDir, '.cursor')),
       ruleTarget: {
-        kind: 'dedicated-mdc',
-        path: path.join(homeDir, '.cursor', 'rules', 'starback.mdc')
+        kind: 'cursor-plugin',
+        pluginDir: cursorPluginDir,
+        path: path.join(cursorPluginDir, 'rules', 'starback.mdc')
       },
-      skillPaths: [
-        path.join(homeDir, '.cursor', 'skills', 'starback', 'SKILL.md'),
-        path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')
-      ]
+      skillPaths: [path.join(cursorPluginDir, 'skills', 'starback', 'SKILL.md')]
+    },
+    {
+      id: 'antigravity',
+      label: 'Google Antigravity',
+      detect: () =>
+        fs.existsSync(path.join(homeDir, '.gemini', 'config')) ||
+        fs.existsSync(path.join(homeDir, '.gemini', 'antigravity')),
+      ruleTarget: {
+        kind: 'markdown-block',
+        path: agyDefaultRulePath
+      },
+      skillPaths: [path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')]
+    },
+    {
+      id: 'gemini-cli',
+      label: 'Gemini CLI',
+      detect: () =>
+        fs.existsSync(path.join(homeDir, '.gemini', 'GEMINI.md')) ||
+        fs.existsSync(path.join(homeDir, '.gemini', 'settings.json')) ||
+        fs.existsSync(path.join(homeDir, '.gemini', 'skills')),
+      ruleTarget: {
+        kind: 'markdown-block',
+        path: sharedGeminiMd
+      },
+      skillPaths: [path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')]
     },
     {
       id: 'windsurf',
       label: 'Windsurf',
       detect: () =>
-        fs.existsSync(path.join(homeDir, '.codeium', 'windsurf')) ||
-        fs.existsSync(path.join(homeDir, '.windsurf')),
+        fs.existsSync(windsurfPrimary) || fs.existsSync(windsurfLegacy),
       ruleTarget: {
         kind: 'markdown-block',
-        path: fs.existsSync(path.join(homeDir, '.windsurf'))
-          ? path.join(homeDir, '.windsurf', 'memories', 'global_rules.md')
-          : path.join(homeDir, '.codeium', 'windsurf', 'memories', 'global_rules.md')
+        path: path.join(windsurfRoot, 'memories', 'global_rules.md')
       },
-      skillPaths: [path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')]
+      skillPaths: [path.join(windsurfRoot, 'skills', 'starback', 'SKILL.md')]
     },
     {
       id: 'opencode',
@@ -188,35 +562,124 @@ export function getAgentDefinitions(homeDir) {
         kind: 'markdown-block',
         path: path.join(homeDir, '.config', 'opencode', 'AGENTS.md')
       },
-      skillPaths: [path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')]
+      skillPaths: [path.join(homeDir, '.config', 'opencode', 'skills', 'starback', 'SKILL.md')]
     },
     {
       id: 'cline',
-      label: 'Cline / Roo Code',
+      label: 'Cline',
       detect: () =>
-        fs.existsSync(path.join(homeDir, 'Documents', 'Cline')) ||
-        fs.existsSync(path.join(homeDir, '.roo')),
+        fs.existsSync(clineDocsDir) || fs.existsSync(clineHiddenDir),
       ruleTarget: {
         kind: 'dedicated-file',
-        path: fs.existsSync(path.join(homeDir, '.roo'))
-          ? path.join(homeDir, '.roo', 'rules', 'starback.md')
-          : path.join(homeDir, 'Documents', 'Cline', 'Rules', 'starback.md')
+        path: clineRulePath
       },
-      skillPaths: [path.join(homeDir, '.agents', 'skills', 'starback', 'SKILL.md')]
+      skillPaths: [path.join(clineHiddenDir, 'skills', 'starback', 'SKILL.md')]
+    },
+    {
+      id: 'roo',
+      label: 'Roo Code',
+      detect: () => fs.existsSync(path.join(homeDir, '.roo')),
+      ruleTarget: {
+        kind: 'dedicated-file',
+        path: path.join(homeDir, '.roo', 'rules', 'starback.md')
+      },
+      skillPaths: [path.join(homeDir, '.roo', 'skills', 'starback', 'SKILL.md')]
+    },
+    {
+      id: 'trae',
+      label: 'Trae',
+      detect: () =>
+        fs.existsSync(traePrimary) || fs.existsSync(traeCn),
+      ruleTarget: {
+        kind: 'markdown-block',
+        path: path.join(traeRoot, 'user_rules')
+      },
+      skillPaths: [path.join(traeRoot, 'skills', 'starback', 'SKILL.md')]
+    },
+    {
+      id: 'copilot',
+      label: 'GitHub Copilot',
+      detect: () => fs.existsSync(path.join(homeDir, '.copilot')),
+      ruleTarget: {
+        kind: 'markdown-block',
+        path: path.join(homeDir, '.copilot', 'copilot-instructions.md')
+      },
+      skillPaths: [path.join(homeDir, '.copilot', 'skills', 'starback', 'SKILL.md')]
     }
   ];
 }
 
-export function installLocalRuntime(paths) {
-  const { runtimeDir, binDir, homeDir } = paths;
-  if (path.resolve(PACKAGE_ROOT) !== path.resolve(runtimeDir)) {
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
-    fs.mkdirSync(runtimeDir, { recursive: true });
-    fs.copyFileSync(path.join(PACKAGE_ROOT, 'package.json'), path.join(runtimeDir, 'package.json'));
-    for (const dirName of ['bin', 'src', 'skills']) {
-      fs.cpSync(path.join(PACKAGE_ROOT, dirName), path.join(runtimeDir, dirName), {
-        recursive: true
-      });
+function isOwnedStarbackSymlink(localBinLink, paths) {
+  const rawTarget = fs.readlinkSync(localBinLink);
+  const resolvedTarget = safeRealpath(path.resolve(path.dirname(localBinLink), rawTarget));
+  const expectedBin = safeRealpath(path.join(paths.binDir, 'starback'));
+  if (resolvedTarget === expectedBin) return true;
+
+  const sbRoot = safeRealpath(paths.starbackHome);
+  if (resolvedTarget.startsWith(`${sbRoot}${path.sep}`)) return true;
+
+  const defaultSbRoot = safeRealpath(path.join(paths.homeDir, '.starback'));
+  if (resolvedTarget.startsWith(`${defaultSbRoot}${path.sep}`)) return true;
+
+  return false;
+}
+
+export function installLocalRuntime(paths, platform = process.platform) {
+  const { starbackHome, runtimeDir, binDir, homeDir } = paths;
+  ensurePrivateDir(starbackHome);
+
+  if (safeRealpath(PACKAGE_ROOT) !== safeRealpath(runtimeDir)) {
+    const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+    const stagingDir = `${runtimeDir}.staging.${nonce}`;
+    const backupDir = `${runtimeDir}.old.${nonce}`;
+
+    try {
+      fs.mkdirSync(stagingDir, { recursive: true });
+      fs.copyFileSync(
+        path.join(PACKAGE_ROOT, 'package.json'),
+        path.join(stagingDir, 'package.json')
+      );
+      for (const dirName of ['bin', 'src', 'skills']) {
+        fs.cpSync(path.join(PACKAGE_ROOT, dirName), path.join(stagingDir, dirName), {
+          recursive: true
+        });
+      }
+
+      if (fs.existsSync(runtimeDir)) {
+        try {
+          fs.renameSync(runtimeDir, backupDir);
+          try {
+            fs.renameSync(stagingDir, runtimeDir);
+          } catch (swapErr) {
+            try {
+              fs.renameSync(backupDir, runtimeDir);
+            } catch {
+              // Ignore rollback error
+            }
+            throw swapErr;
+          }
+          fs.rmSync(backupDir, { recursive: true, force: true });
+        } catch (renameErr) {
+          if (
+            platform === 'win32' &&
+            (renameErr?.code === 'EPERM' ||
+              renameErr?.code === 'EBUSY' ||
+              renameErr?.code === 'EACCES')
+          ) {
+            fs.cpSync(stagingDir, runtimeDir, { recursive: true, force: true });
+          } else {
+            throw renameErr;
+          }
+        }
+      } else {
+        fs.renameSync(stagingDir, runtimeDir);
+      }
+    } finally {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup
+      }
     }
   }
 
@@ -225,31 +688,37 @@ export function installLocalRuntime(paths) {
   const posixBin = path.join(binDir, 'starback');
   const nodeExec = process.execPath;
 
-  const posixShim = [
-    '#!/bin/sh',
-    `NODE_BIN=${posixSingleQuote(nodeExec)}`,
-    'if [ ! -x "$NODE_BIN" ]; then',
-    '  NODE_BIN="$(command -v node 2>/dev/null || echo node)"',
-    'fi',
-    `exec "$NODE_BIN" ${posixSingleQuote(entryScript)} "$@"`
-  ].join('\n') + '\n';
+  const posixShim =
+    [
+      '#!/bin/sh',
+      `NODE_BIN=${posixSingleQuote(nodeExec)}`,
+      'if [ ! -x "$NODE_BIN" ]; then',
+      '  NODE_BIN="$(command -v node 2>/dev/null || echo node)"',
+      'fi',
+      `exec "$NODE_BIN" ${posixSingleQuote(entryScript)} "$@"`
+    ].join('\n') + '\n';
 
-  fs.writeFileSync(posixBin, posixShim, { encoding: 'utf8', mode: 0o755 });
-  fs.chmodSync(posixBin, 0o755);
+  writeTextAtomic(posixBin, posixShim, { mode: 0o755 });
 
   const winBin = path.join(binDir, 'starback.cmd');
-  const winShim = [
-    '@echo off',
-    `set "STARBACK_NODE=${nodeExec}"`,
-    'if exist "%STARBACK_NODE%" "%STARBACK_NODE%" "%~dp0..\\runtime\\bin\\starback.mjs" %* & exit /b %ERRORLEVEL%',
-    'node "%~dp0..\\runtime\\bin\\starback.mjs" %*',
-    'exit /b %ERRORLEVEL%'
-  ].join('\r\n') + '\r\n';
-  fs.writeFileSync(winBin, winShim, 'utf8');
+  const winShim =
+    [
+      '@echo off',
+      'setlocal',
+      `set "STARBACK_NODE=${nodeExec}"`,
+      'if exist "%STARBACK_NODE%" (',
+      '  "%STARBACK_NODE%" "%~dp0..\\runtime\\bin\\starback.mjs" %*',
+      '  exit /b',
+      ')',
+      'node "%~dp0..\\runtime\\bin\\starback.mjs" %*',
+      'exit /b'
+    ].join('\r\n') + '\r\n';
 
-  // Best-effort symlink into ~/.local/bin/starback if ~/.local/bin already exists
+  writeTextAtomic(winBin, winShim, { mode: 0o755 });
+
+  // Best-effort symlink into <homeDir>/.local/bin/starback if <homeDir>/.local/bin exists
   let linkedLocalBin = null;
-  if (process.platform !== 'win32') {
+  if (platform !== 'win32') {
     const localBinDir = path.join(homeDir, '.local', 'bin');
     const localBinLink = path.join(localBinDir, 'starback');
     if (fs.existsSync(localBinDir)) {
@@ -257,12 +726,9 @@ export function installLocalRuntime(paths) {
         let canLink = false;
         try {
           const lstat = fs.lstatSync(localBinLink);
-          if (lstat.isSymbolicLink()) {
-            const target = fs.readlinkSync(localBinLink);
-            if (target.includes('.starback')) {
-              fs.unlinkSync(localBinLink);
-              canLink = true;
-            }
+          if (lstat.isSymbolicLink() && isOwnedStarbackSymlink(localBinLink, paths)) {
+            fs.unlinkSync(localBinLink);
+            canLink = true;
           }
         } catch {
           // Does not exist yet
@@ -273,7 +739,7 @@ export function installLocalRuntime(paths) {
           linkedLocalBin = localBinLink;
         }
       } catch {
-        // Non-fatal if ~/.local/bin is read-only
+        // Non-fatal if .local/bin is read-only
       }
     }
   }
@@ -281,73 +747,189 @@ export function installLocalRuntime(paths) {
   return { posixBin, winBin, linkedLocalBin };
 }
 
-export function installForAgents({ env = process.env, requestedAgents = null, dryRun = false } = {}) {
-  const paths = resolvePaths(env);
+export function installForAgents({
+  env = process.env,
+  requestedAgents = null,
+  dryRun = false,
+  allowPermissions = true,
+  platform = process.platform
+} = {}) {
+  const paths = resolvePaths(env, platform);
   const allDefs = getAgentDefinitions(paths.homeDir);
 
   let selectedDefs;
-  if (requestedAgents && requestedAgents.length > 0) {
-    if (requestedAgents.includes('all')) {
-      selectedDefs = allDefs;
-    } else {
-      const unknown = requestedAgents.filter((id) => !allDefs.some((d) => d.id === id));
-      if (unknown.length > 0) {
-        const valid = allDefs.map((d) => d.id).join(', ');
-        throw new StarbackInputError(`Unknown agent(s): ${unknown.join(', ')}. Supported: ${valid}, all`);
-      }
-      selectedDefs = allDefs.filter((d) => requestedAgents.includes(d.id));
+  let preSeededAll = false;
+  if (requestedAgents !== null) {
+    if (requestedAgents.length === 0) {
+      const valid = allDefs.map((d) => d.id).join(', ');
+      throw new StarbackInputError(
+        `--agents requires at least one agent ID. Supported: ${valid}, all`
+      );
     }
+    const unknown = requestedAgents.filter(
+      (id) => id !== 'all' && !allDefs.some((d) => d.id === id)
+    );
+    if (unknown.length > 0) {
+      const valid = allDefs.map((d) => d.id).join(', ');
+      throw new StarbackInputError(`Unknown agent(s): ${unknown.join(', ')}. Supported: ${valid}, all`);
+    }
+    preSeededAll = requestedAgents.includes('all');
+    selectedDefs = preSeededAll
+      ? allDefs
+      : allDefs.filter((d) => requestedAgents.includes(d.id));
   } else {
     selectedDefs = allDefs.filter((d) => d.detect());
   }
 
-  const cliCommand = getCliInvocationPath(paths);
+  const selectedIds = new Set(selectedDefs.map((d) => d.id));
+  const bothGeminiEcosystem =
+    selectedIds.has('antigravity') && selectedIds.has('gemini-cli');
+  const sharedGeminiMd = path.join(paths.homeDir, '.gemini', 'GEMINI.md');
+  const agyConfigGeminiMd = path.join(paths.homeDir, '.gemini', 'config', 'GEMINI.md');
+
+  const cliCommand = getCliInvocationPath(paths, platform);
   const ruleBlock = buildRuleBlock(cliCommand);
   const skillContent = buildSkillContent(cliCommand);
 
   let runtimeInfo = null;
   if (!dryRun) {
-    runtimeInfo = installLocalRuntime(paths);
+    runtimeInfo = installLocalRuntime(paths, platform);
   }
 
+  const writtenRules = new Set();
   const writtenSkills = new Set();
+  const configuredPermissions = [];
+  const permissionWarnings = [];
   const universalSkillPath = path.join(paths.homeDir, '.agents', 'skills', 'starback', 'SKILL.md');
-  if (!dryRun) {
-    fs.mkdirSync(path.dirname(universalSkillPath), { recursive: true });
-    fs.writeFileSync(universalSkillPath, skillContent, 'utf8');
+
+  // Only fall back to writing universalSkillPath automatically when NO explicit --agents
+  // subset was requested AND zero agent folders were detected on the machine.
+  if (selectedDefs.length === 0 && (!requestedAgents || requestedAgents.length === 0)) {
+    if (!dryRun) {
+      writeTextAtomic(universalSkillPath, skillContent);
+    }
+    writtenSkills.add(universalSkillPath);
   }
-  writtenSkills.add(universalSkillPath);
+
+  const stripMarkedBlockFromFile = (candidatePath) => {
+    if (!fs.existsSync(candidatePath)) return;
+    try {
+      const raw = fs.readFileSync(candidatePath, 'utf8');
+      const stripped = removeMarkedBlock(raw);
+      if (stripped.changed) {
+        if (!stripped.content.trim()) {
+          fs.rmSync(candidatePath, { force: true });
+        } else {
+          writeTextAtomic(candidatePath, stripped.content);
+        }
+      }
+    } catch {
+      // Leave untouched if user file has manual broken markers
+    }
+  };
+
+  // If Antigravity and Gemini CLI coexist (or ~/.gemini/GEMINI.md is chosen),
+  // clean any redundant Starback block from ~/.gemini/config/GEMINI.md.
+  if (
+    !dryRun &&
+    (bothGeminiEcosystem ||
+      selectedDefs.some((d) => d.ruleTarget.path === sharedGeminiMd))
+  ) {
+    stripMarkedBlockFromFile(agyConfigGeminiMd);
+  }
 
   const configuredAgents = [];
+  const windsurfPrimaryRule = path.join(
+    paths.homeDir,
+    '.codeium',
+    'windsurf',
+    'memories',
+    'global_rules.md'
+  );
+  const windsurfLegacyRule = path.join(
+    paths.homeDir,
+    '.windsurf',
+    'memories',
+    'global_rules.md'
+  );
+
   for (const def of selectedDefs) {
-    const rulePath = def.ruleTarget.path;
-    if (!dryRun) {
-      fs.mkdirSync(path.dirname(rulePath), { recursive: true });
-      if (def.ruleTarget.kind === 'dedicated-mdc') {
-        fs.writeFileSync(rulePath, buildCursorMdcContent(cliCommand), 'utf8');
-      } else if (def.ruleTarget.kind === 'dedicated-file') {
-        fs.writeFileSync(rulePath, `${ruleBlock}\n`, 'utf8');
-      } else {
-        const existing = fs.existsSync(rulePath) ? fs.readFileSync(rulePath, 'utf8') : '';
-        const updated = upsertMarkedBlock(existing, ruleBlock);
-        fs.writeFileSync(rulePath, updated, 'utf8');
+    const effectiveRulePath =
+      bothGeminiEcosystem && def.id === 'antigravity'
+        ? sharedGeminiMd
+        : def.ruleTarget.path;
+
+    if (!dryRun && def.id === 'windsurf' && effectiveRulePath === windsurfPrimaryRule) {
+      stripMarkedBlockFromFile(windsurfLegacyRule);
+    }
+
+    if (!writtenRules.has(effectiveRulePath)) {
+      if (!dryRun) {
+        if (def.ruleTarget.kind === 'cursor-plugin') {
+          const pluginDir = def.ruleTarget.pluginDir;
+          writeTextAtomic(
+            path.join(pluginDir, '.cursor-plugin', 'plugin.json'),
+            buildCursorPluginManifest()
+          );
+          writeTextAtomic(effectiveRulePath, buildCursorMdcContent(cliCommand));
+
+          // Clean up legacy v0.1.0 ~/.cursor/rules/starback.mdc and ~/.cursor/skills/starback
+          const legacyCursorMdc = path.join(paths.homeDir, '.cursor', 'rules', 'starback.mdc');
+          const legacyCursorSkillDir = path.join(paths.homeDir, '.cursor', 'skills', 'starback');
+          if (fs.existsSync(legacyCursorMdc)) {
+            fs.rmSync(legacyCursorMdc, { force: true });
+          }
+          if (fs.existsSync(legacyCursorSkillDir)) {
+            fs.rmSync(legacyCursorSkillDir, { recursive: true, force: true });
+          }
+        } else if (def.ruleTarget.kind === 'dedicated-file') {
+          writeTextAtomic(effectiveRulePath, `${ruleBlock}\n`);
+        } else {
+          const existing = fs.existsSync(effectiveRulePath)
+            ? fs.readFileSync(effectiveRulePath, 'utf8')
+            : '';
+          const updated = upsertMarkedBlock(existing, ruleBlock);
+          writeTextAtomic(effectiveRulePath, updated);
+        }
       }
+      writtenRules.add(effectiveRulePath);
     }
 
     for (const sp of def.skillPaths) {
       if (!writtenSkills.has(sp)) {
         if (!dryRun) {
-          fs.mkdirSync(path.dirname(sp), { recursive: true });
-          fs.writeFileSync(sp, skillContent, 'utf8');
+          writeTextAtomic(sp, skillContent);
         }
         writtenSkills.add(sp);
+      }
+    }
+
+    if (allowPermissions) {
+      if (def.id === 'codex') {
+        const codexRulePath = path.join(paths.homeDir, '.codex', 'rules', 'starback.rules');
+        if (!dryRun) {
+          writeTextAtomic(codexRulePath, buildCodexExecRules(paths, platform));
+        }
+        configuredPermissions.push({ agent: 'codex', path: codexRulePath });
+      } else if (def.id === 'claude') {
+        const claudeSettingsPath = path.join(paths.homeDir, '.claude', 'settings.json');
+        if (!dryRun) {
+          const permRes = upsertClaudeSettingsPermissions(claudeSettingsPath, paths, platform);
+          if (permRes.warning) {
+            permissionWarnings.push(permRes.warning);
+          } else {
+            configuredPermissions.push({ agent: 'claude', path: claudeSettingsPath });
+          }
+        } else {
+          configuredPermissions.push({ agent: 'claude', path: claudeSettingsPath });
+        }
       }
     }
 
     configuredAgents.push({
       id: def.id,
       label: def.label,
-      rulePath,
+      rulePath: effectiveRulePath,
       skillPaths: def.skillPaths
     });
   }
@@ -356,36 +938,104 @@ export function installForAgents({ env = process.env, requestedAgents = null, dr
     cliCommand,
     runtimeInfo,
     universalSkillPath,
+    preSeededAll,
     configuredAgents,
+    configuredPermissions,
+    permissionWarnings,
     writtenSkills: Array.from(writtenSkills)
   };
 }
 
-export function uninstallFromAgents({ env = process.env, purge = false } = {}) {
-  const paths = resolvePaths(env);
+function pruneEmptyParentDirs(startDir, stopDirs) {
+  let current = path.resolve(startDir);
+  while (!stopDirs.has(current)) {
+    try {
+      fs.rmdirSync(current);
+    } catch {
+      break;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
+export function uninstallFromAgents({
+  env = process.env,
+  purge = false,
+  platform = process.platform
+} = {}) {
+  const paths = resolvePaths(env, platform);
   const allDefs = getAgentDefinitions(paths.homeDir);
+  const pruneStopDirs = new Set([
+    path.resolve(paths.homeDir),
+    path.resolve(paths.homeDir, 'Documents'),
+    path.resolve(paths.homeDir, '.config'),
+    path.resolve(paths.homeDir, '.local'),
+    path.resolve(paths.homeDir, '.local', 'bin')
+  ]);
 
   const cleanedRules = [];
   const removedSkills = [];
+  const cleanedPermissions = [];
+  const dirsToPrune = new Set();
+
+  // Remove Cursor local plugin directory (plus legacy v0.1.0 ~/.cursor/rules/starback.mdc)
+  const cursorPluginDir = path.join(paths.homeDir, '.cursor', 'plugins', 'local', 'starback');
+  if (fs.existsSync(cursorPluginDir)) {
+    fs.rmSync(cursorPluginDir, { recursive: true, force: true });
+    cleanedRules.push(cursorPluginDir);
+    dirsToPrune.add(path.dirname(cursorPluginDir));
+  }
 
   const candidateRuleTargets = [
-    ...allDefs.map((d) => d.ruleTarget),
-    // Also cover alternate Windsurf / Cline locations in case directory layout changed
+    ...allDefs
+      .filter((d) => d.ruleTarget.kind !== 'cursor-plugin')
+      .map((d) => d.ruleTarget),
+    // Cover alternate / legacy locations across OS & distributions
+    {
+      kind: 'dedicated-file',
+      path: path.join(paths.homeDir, '.cursor', 'rules', 'starback.mdc')
+    },
     {
       kind: 'markdown-block',
-      path: path.join(paths.homeDir, '.windsurf', 'memories', 'global_rules.md')
+      path: path.join(paths.homeDir, '.gemini', 'GEMINI.md')
+    },
+    {
+      kind: 'markdown-block',
+      path: path.join(paths.homeDir, '.gemini', 'config', 'GEMINI.md')
     },
     {
       kind: 'markdown-block',
       path: path.join(paths.homeDir, '.codeium', 'windsurf', 'memories', 'global_rules.md')
     },
     {
-      kind: 'dedicated-file',
-      path: path.join(paths.homeDir, '.roo', 'rules', 'starback.md')
+      kind: 'markdown-block',
+      path: path.join(paths.homeDir, '.windsurf', 'memories', 'global_rules.md')
     },
     {
       kind: 'dedicated-file',
       path: path.join(paths.homeDir, 'Documents', 'Cline', 'Rules', 'starback.md')
+    },
+    {
+      kind: 'dedicated-file',
+      path: path.join(paths.homeDir, '.cline', 'rules', 'starback.md')
+    },
+    {
+      kind: 'dedicated-file',
+      path: path.join(paths.homeDir, '.roo', 'rules', 'starback.md')
+    },
+    {
+      kind: 'markdown-block',
+      path: path.join(paths.homeDir, '.trae', 'user_rules')
+    },
+    {
+      kind: 'markdown-block',
+      path: path.join(paths.homeDir, '.trae-cn', 'user_rules')
+    },
+    {
+      kind: 'markdown-block',
+      path: path.join(paths.homeDir, '.copilot', 'copilot-instructions.md')
     }
   ];
 
@@ -394,9 +1044,10 @@ export function uninstallFromAgents({ env = process.env, purge = false } = {}) {
     if (seenRules.has(target.path) || !fs.existsSync(target.path)) continue;
     seenRules.add(target.path);
 
-    if (target.kind === 'dedicated-mdc' || target.kind === 'dedicated-file') {
+    if (target.kind === 'dedicated-file') {
       fs.rmSync(target.path, { force: true });
       cleanedRules.push(target.path);
+      dirsToPrune.add(path.dirname(target.path));
       continue;
     }
 
@@ -405,8 +1056,9 @@ export function uninstallFromAgents({ env = process.env, purge = false } = {}) {
     if (changed) {
       if (!content.trim()) {
         fs.rmSync(target.path, { force: true });
+        dirsToPrune.add(path.dirname(target.path));
       } else {
-        fs.writeFileSync(target.path, content, 'utf8');
+        writeTextAtomic(target.path, content);
       }
       cleanedRules.push(target.path);
     }
@@ -414,24 +1066,53 @@ export function uninstallFromAgents({ env = process.env, purge = false } = {}) {
 
   const skillDirs = new Set([
     path.join(paths.homeDir, '.agents', 'skills', 'starback'),
-    ...allDefs.flatMap((d) => d.skillPaths.map((p) => path.dirname(p)))
+    path.join(paths.homeDir, '.gemini', 'skills', 'starback'),
+    path.join(paths.homeDir, '.cursor', 'skills', 'starback'),
+    path.join(paths.homeDir, '.codeium', 'windsurf', 'skills', 'starback'),
+    path.join(paths.homeDir, '.windsurf', 'skills', 'starback'),
+    path.join(paths.homeDir, '.cline', 'skills', 'starback'),
+    path.join(paths.homeDir, '.trae', 'skills', 'starback'),
+    path.join(paths.homeDir, '.trae-cn', 'skills', 'starback'),
+    ...allDefs
+      .filter((d) => d.ruleTarget.kind !== 'cursor-plugin')
+      .flatMap((d) => d.skillPaths.map((p) => path.dirname(p)))
   ]);
   for (const dir of skillDirs) {
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
       removedSkills.push(dir);
+      dirsToPrune.add(path.dirname(dir));
     }
   }
 
-  // Remove ~/.local/bin/starback symlink if ours
+  // Clean Codex execution policy rule
+  const codexRulesDir = path.join(paths.homeDir, '.codex', 'rules');
+  const codexRuleFile = path.join(codexRulesDir, 'starback.rules');
+  if (fs.existsSync(codexRuleFile)) {
+    fs.rmSync(codexRuleFile, { force: true });
+    cleanedPermissions.push(codexRuleFile);
+    dirsToPrune.add(codexRulesDir);
+  }
+
+  // Clean Claude Code settings.json permissions.allow entries
+  const claudeSettingsPath = path.join(paths.homeDir, '.claude', 'settings.json');
+  if (removeClaudeSettingsPermissions(claudeSettingsPath, paths)) {
+    cleanedPermissions.push(claudeSettingsPath);
+    if (!fs.existsSync(claudeSettingsPath)) {
+      dirsToPrune.add(path.dirname(claudeSettingsPath));
+    }
+  }
+
+  for (const dir of dirsToPrune) {
+    pruneEmptyParentDirs(dir, pruneStopDirs);
+  }
+
+  // Remove <homeDir>/.local/bin/starback symlink if owned by Starback
   const localBinLink = path.join(paths.homeDir, '.local', 'bin', 'starback');
   try {
     const lstat = fs.lstatSync(localBinLink);
-    if (lstat.isSymbolicLink()) {
-      const linkTarget = fs.readlinkSync(localBinLink);
-      if (linkTarget.includes('.starback') || path.resolve(path.dirname(localBinLink), linkTarget).startsWith(paths.starbackHome)) {
-        fs.unlinkSync(localBinLink);
-      }
+    if (lstat.isSymbolicLink() && isOwnedStarbackSymlink(localBinLink, paths)) {
+      fs.unlinkSync(localBinLink);
     }
   } catch {
     // Not present
@@ -449,6 +1130,7 @@ export function uninstallFromAgents({ env = process.env, purge = false } = {}) {
   return {
     cleanedRules,
     removedSkills,
+    cleanedPermissions,
     purgedHome: purge ? paths.starbackHome : null
   };
 }

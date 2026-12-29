@@ -9,22 +9,112 @@ export const DEFAULT_CONFIG = Object.freeze({
   windowMinutes: 10
 });
 
-function writeJsonAtomic(filePath, data) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, filePath);
+export function isReadOnlyFsError(err) {
+  return Boolean(
+    err &&
+      (err.code === 'EACCES' ||
+        err.code === 'EPERM' ||
+        err.code === 'EROFS')
+  );
 }
 
-export function resolvePaths(env = process.env) {
-  const homeDir = env.HOME || env.USERPROFILE || os.homedir();
-  const starbackHome = env.STARBACK_HOME
-    ? path.resolve(env.STARBACK_HOME)
-    : path.join(homeDir, '.starback');
+export function ensurePrivateDir(dirPath) {
+  const existed = fs.existsSync(dirPath);
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (!existed && process.platform !== 'win32') {
+    try {
+      fs.chmodSync(dirPath, 0o700);
+    } catch {
+      // Ignore chmod issues on special filesystems
+    }
+  }
+}
+
+function writeJsonAtomic(filePath, data, { privateFile = true } = {}) {
+  const dir = path.dirname(filePath);
+  if (privateFile) {
+    ensurePrivateDir(dir);
+  } else {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  const tmpPath = `${filePath}.${nonce}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', {
+      encoding: 'utf8',
+      mode: privateFile ? 0o600 : 0o644
+    });
+    if (privateFile && process.platform !== 'win32') {
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // Ignore chmod issues on special filesystems
+      }
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function safeRealpath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const tail = [];
+  let current = resolved;
+  while (true) {
+    try {
+      return path.join(fs.realpathSync(current), ...tail);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      tail.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+export function resolvePaths(env = process.env, platform = process.platform) {
+  const systemHome =
+    platform === 'win32'
+      ? env.USERPROFILE || os.homedir()
+      : env.HOME || env.USERPROFILE || os.homedir();
+
+  const defaultStarbackHome = path.join(systemHome, '.starback');
+
+  let starbackHome;
+  if (env.STARBACK_HOME) {
+    starbackHome = path.resolve(env.STARBACK_HOME);
+  } else if (env.STARBACK_AGENT_HOME) {
+    starbackHome = path.join(path.resolve(env.STARBACK_AGENT_HOME), '.starback');
+  } else {
+    starbackHome = defaultStarbackHome;
+  }
+
+  let homeDir;
+  if (env.STARBACK_AGENT_HOME) {
+    homeDir = path.resolve(env.STARBACK_AGENT_HOME);
+  } else if (
+    env.STARBACK_HOME &&
+    safeRealpath(starbackHome) !== safeRealpath(defaultStarbackHome)
+  ) {
+    // Isolate AI agent config writes inside STARBACK_HOME when a custom
+    // STARBACK_HOME is set without an explicit STARBACK_AGENT_HOME, preventing
+    // accidental pollution of real user home agent configs or ~/.local/bin.
+    homeDir = path.join(starbackHome, 'agent-home');
+  } else {
+    homeDir = systemHome;
+  }
 
   return {
     homeDir,
+    systemHome,
     starbackHome,
     configPath: path.join(starbackHome, 'config.json'),
     cachePath: path.join(starbackHome, 'cache.json'),
@@ -71,7 +161,7 @@ export function validateConfig(cfg) {
 export function saveConfig(starbackHome, updates) {
   const current = loadConfig(starbackHome);
   const next = validateConfig({ ...current, ...updates });
-  writeJsonAtomic(path.join(starbackHome, 'config.json'), next);
+  writeJsonAtomic(path.join(starbackHome, 'config.json'), next, { privateFile: true });
   return next;
 }
 
@@ -86,7 +176,24 @@ export function loadAuthCache(starbackHome) {
 }
 
 export function saveAuthCache(starbackHome, cacheEntry) {
-  writeJsonAtomic(path.join(starbackHome, 'cache.json'), cacheEntry);
+  writeJsonAtomic(path.join(starbackHome, 'cache.json'), cacheEntry, { privateFile: true });
+}
+
+function ledgerEndsWithNewline(ledgerPath) {
+  try {
+    const stat = fs.statSync(ledgerPath);
+    if (stat.size === 0) return true;
+    const fd = fs.openSync(ledgerPath, 'r');
+    try {
+      const buf = Buffer.alloc(1);
+      fs.readSync(fd, buf, 0, 1, stat.size - 1);
+      return buf[0] === 0x0a;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return true;
+  }
 }
 
 export function appendLedgerEvent(starbackHome, event) {
@@ -103,16 +210,103 @@ export function appendLedgerEvent(starbackHome, event) {
     agent: event.agent || null,
     reasonCode: event.reasonCode || null
   };
-  fs.mkdirSync(starbackHome, { recursive: true });
-  fs.appendFileSync(
-    path.join(starbackHome, 'ledger.jsonl'),
-    JSON.stringify(record) + '\n',
-    'utf8'
-  );
+  if (event.preExistingStar) {
+    record.preExistingStar = true;
+  }
+  if (event.unverifiedVisibility) {
+    record.unverifiedVisibility = true;
+  }
+  if (event.aliasKey && event.aliasKey.toLowerCase() !== event.key.toLowerCase()) {
+    record.aliasKey = event.aliasKey.toLowerCase();
+  }
+  if (event.previousKey && event.previousKey.toLowerCase() !== event.key.toLowerCase()) {
+    record.previousKey = event.previousKey.toLowerCase();
+  }
+
+  ensurePrivateDir(starbackHome);
+  const ledgerPath = path.join(starbackHome, 'ledger.jsonl');
+  const prefix = fs.existsSync(ledgerPath) && !ledgerEndsWithNewline(ledgerPath) ? '\n' : '';
+  fs.appendFileSync(ledgerPath, `${prefix}${JSON.stringify(record)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600
+  });
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(ledgerPath, 0o600);
+    } catch {
+      // Ignore chmod issues on special filesystems
+    }
+  }
   return record;
 }
 
-export function readLedgerEvents(starbackHome) {
+export function purgeRepoFromLedger(starbackHome, keysToPurge) {
+  const ledgerPath = path.join(starbackHome, 'ledger.jsonl');
+  if (!fs.existsSync(ledgerPath)) return false;
+
+  const purgeSet = new Set(
+    Array.from(keysToPurge || [])
+      .filter(Boolean)
+      .map((k) => String(k).toLowerCase())
+  );
+  if (purgeSet.size === 0) return false;
+
+  const raw = fs.readFileSync(ledgerPath, 'utf8');
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  let removed = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line);
+      const candidates = [
+        parsed?.key,
+        parsed?.repo,
+        parsed?.aliasKey,
+        parsed?.previousKey
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).toLowerCase());
+      if (candidates.some((c) => purgeSet.has(c))) {
+        removed = true;
+        continue;
+      }
+    } catch {
+      // Preserve or skip malformed lines independently
+      continue;
+    }
+    kept.push(line);
+  }
+
+  if (!removed) return false;
+
+  const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  const tmpPath = `${ledgerPath}.${nonce}.tmp`;
+  try {
+    const nextContent = kept.length > 0 ? `${kept.join('\n')}\n` : '';
+    fs.writeFileSync(tmpPath, nextContent, { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // Ignore
+      }
+    }
+    fs.renameSync(tmpPath, ledgerPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore
+    }
+    throw err;
+  }
+  return true;
+}
+
+export function readLedgerEvents(starbackHome, { silentWarnings = false } = {}) {
   const ledgerPath = path.join(starbackHome, 'ledger.jsonl');
   if (!fs.existsSync(ledgerPath)) {
     return [];
@@ -120,26 +314,67 @@ export function readLedgerEvents(starbackHome) {
   const content = fs.readFileSync(ledgerPath, 'utf8');
   const lines = content.split(/\r?\n/);
   const events = [];
+  const badLineNumbers = [];
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim();
     if (!line) continue;
     try {
-      events.push(JSON.parse(line));
-    } catch (err) {
-      throw new Error(`Corrupted ledger JSONL at ${ledgerPath}:${i + 1}: ${err.message}`);
+      const parsed = JSON.parse(line);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        typeof parsed.action === 'string' &&
+        (typeof parsed.key === 'string' || typeof parsed.repo === 'string')
+      ) {
+        events.push(parsed);
+      } else {
+        badLineNumbers.push(i + 1);
+      }
+    } catch {
+      badLineNumbers.push(i + 1);
     }
   }
+
+  if (badLineNumbers.length > 0 && !silentWarnings) {
+    console.error(
+      `⚠ Starback warning: Ignored ${badLineNumbers.length} corrupted/truncated line(s) in ${ledgerPath} (line ${badLineNumbers.join(', ')}).`
+    );
+  }
+
   return events;
 }
 
-export function materializeLedger(starbackHome) {
-  const events = readLedgerEvents(starbackHome);
+export function resolveLedgerRepoEntry(state, rawKey) {
+  const normalized = String(rawKey || '').toLowerCase();
+  if (!normalized) return null;
+  const canonicalKey = state.aliases.get(normalized) || normalized;
+  return state.repos.get(canonicalKey) || state.repos.get(normalized) || null;
+}
+
+export function materializeLedger(starbackHome, options = {}) {
+  const events = readLedgerEvents(starbackHome, options);
   const repos = new Map();
+  const aliases = new Map();
   const apiStarTimestamps = [];
 
-  for (const ev of events) {
-    const key = (ev.key || ev.repo || '').toLowerCase();
-    if (!key) continue;
+  for (let seq = 0; seq < events.length; seq += 1) {
+    const ev = events[seq];
+    const rawKey = (ev.key || ev.repo || '').toLowerCase();
+    if (!rawKey) continue;
+
+    if (ev.aliasKey) {
+      aliases.set(String(ev.aliasKey).toLowerCase(), rawKey);
+    }
+    if (ev.previousKey) {
+      aliases.set(String(ev.previousKey).toLowerCase(), rawKey);
+    }
+
+    const key =
+      ev.action === 'starred' || ev.action === 'synced'
+        ? rawKey
+        : aliases.get(rawKey) || rawKey;
 
     let entry = repos.get(key);
     if (!entry) {
@@ -150,12 +385,59 @@ export function materializeLedger(starbackHome) {
         useCount: 0,
         firstSeenAt: ev.ts,
         lastSeenAt: ev.ts,
+        lastActiveAt: null,
+        lastEventSeq: seq,
         starredAt: null,
         queuedReasonCode: null,
+        preExistingStar: false,
+        unverifiedVisibility: false,
         projects: [],
-        notes: []
+        notes: [],
+        history: []
       };
       repos.set(key, entry);
+    }
+
+    // Merge queued history if repository was renamed before/during sync or live star
+    const migrateKeys = [ev.previousKey, ev.aliasKey]
+      .filter(Boolean)
+      .map((k) => String(k).toLowerCase());
+    for (const prevKey of migrateKeys) {
+      if (prevKey !== key && repos.has(prevKey)) {
+        const prevEntry = repos.get(prevKey);
+        if (entry.status === 'unknown' && prevEntry.status !== 'unknown') {
+          entry.status = prevEntry.status;
+          entry.queuedReasonCode = prevEntry.queuedReasonCode;
+          entry.unverifiedVisibility = prevEntry.unverifiedVisibility;
+          entry.starredAt = entry.starredAt || prevEntry.starredAt;
+          entry.lastActiveAt = entry.lastActiveAt || prevEntry.lastActiveAt;
+          entry.preExistingStar = entry.preExistingStar || prevEntry.preExistingStar;
+        }
+        for (const p of prevEntry.projects) {
+          if (p && !entry.projects.includes(p)) {
+            entry.projects.push(p);
+          }
+        }
+        for (const n of prevEntry.notes) {
+          const dup = entry.notes.some((en) => en.project === n.project && en.why === n.why);
+          if (!dup) {
+            entry.notes.push({ ...n });
+            entry.useCount += 1;
+          }
+        }
+        for (const h of prevEntry.history) {
+          const dupH = entry.history.some(
+            (eh) => eh.project === h.project && eh.why === h.why
+          );
+          if (!dupH) {
+            entry.history.push({ ...h });
+          }
+        }
+        if (prevEntry.notes.length === 0 && prevEntry.useCount > 0 && entry.useCount === 0) {
+          entry.useCount = prevEntry.useCount;
+        }
+        repos.delete(prevKey);
+      }
     }
 
     if (!entry.repo || ev.action === 'starred' || ev.action === 'synced') {
@@ -163,81 +445,152 @@ export function materializeLedger(starbackHome) {
     }
     entry.lastSeenAt = ev.ts;
 
-    const addNote = () => {
-      if (ev.project && !entry.projects.includes(ev.project)) {
-        entry.projects.push(ev.project);
+    const recordNoteAndHistory = (dedupeSameQueuedNote = false) => {
+      const proj = ev.project || '';
+      const why = ev.why || '';
+      if (proj && !entry.projects.includes(proj)) {
+        entry.projects.push(proj);
       }
-      if (ev.why) {
-        const duplicate = entry.notes.some(
-          (n) => n.project === ev.project && n.why === ev.why
+      if (why) {
+        const duplicateNote = entry.notes.some(
+          (n) => n.project === proj && n.why === why
         );
-        if (!duplicate) {
+        if (!duplicateNote) {
           entry.notes.push({
             ts: ev.ts,
-            project: ev.project || '',
-            why: ev.why
+            project: proj,
+            why
           });
         }
+        if (dedupeSameQueuedNote) {
+          const existingHist = entry.history.find(
+            (h) => h.project === proj && h.why === why
+          );
+          if (existingHist) {
+            existingHist.ts = ev.ts;
+            existingHist.seq = seq;
+            existingHist.action = ev.action;
+            return;
+          }
+        }
+        entry.history.push({
+          ts: ev.ts,
+          seq,
+          action: ev.action,
+          project: proj,
+          why,
+          agent: ev.agent || null
+        });
       }
     };
 
     switch (ev.action) {
       case 'starred': {
+        const proj = ev.project || '';
+        const why = ev.why || '';
+        const wasQueuedWithSameNote =
+          entry.status === 'queued' &&
+          entry.notes.some((n) => n.project === proj && n.why === why);
+
         entry.status = 'starred';
         entry.starredAt = ev.ts;
+        entry.lastActiveAt = ev.ts;
+        entry.lastEventSeq = seq;
         entry.queuedReasonCode = null;
-        entry.useCount += 1;
-        addNote();
-        apiStarTimestamps.push(Date.parse(ev.ts));
+        entry.preExistingStar = Boolean(ev.preExistingStar);
+        entry.unverifiedVisibility = false;
+        if (!wasQueuedWithSameNote) {
+          entry.useCount += 1;
+        }
+        recordNoteAndHistory(wasQueuedWithSameNote);
+        if (!ev.preExistingStar) {
+          apiStarTimestamps.push(Date.parse(ev.ts));
+        }
         break;
       }
       case 'reused': {
+        const proj = ev.project || '';
+        const why = ev.why || '';
+        const alreadyRecordedSameNote = entry.notes.some(
+          (n) => n.project === proj && n.why === why
+        );
         entry.status = 'starred';
-        entry.useCount += 1;
-        addNote();
+        entry.lastActiveAt = ev.ts;
+        entry.lastEventSeq = seq;
+        if (!alreadyRecordedSameNote) {
+          entry.useCount += 1;
+        }
+        recordNoteAndHistory(alreadyRecordedSameNote);
         break;
       }
       case 'queued': {
+        const proj = ev.project || '';
+        const why = ev.why || '';
         const alreadyQueuedSameNote =
           entry.status === 'queued' &&
-          entry.notes.some((n) => n.project === ev.project && n.why === ev.why);
+          entry.notes.some((n) => n.project === proj && n.why === why);
+
         if (entry.status !== 'starred') {
+          if (entry.status !== 'queued') {
+            entry.unverifiedVisibility = Boolean(ev.unverifiedVisibility);
+          } else {
+            entry.unverifiedVisibility =
+              entry.unverifiedVisibility && Boolean(ev.unverifiedVisibility);
+          }
           entry.status = 'queued';
           entry.queuedReasonCode = ev.reasonCode || 'ask_mode';
+          entry.lastActiveAt = ev.ts;
+          entry.lastEventSeq = seq;
         }
         if (!alreadyQueuedSameNote) {
           entry.useCount += 1;
         }
-        addNote();
+        recordNoteAndHistory(alreadyQueuedSameNote);
         break;
       }
       case 'synced': {
         entry.status = 'starred';
         entry.starredAt = ev.ts;
+        entry.lastActiveAt = ev.ts;
+        entry.lastEventSeq = seq;
         entry.queuedReasonCode = null;
+        entry.preExistingStar = Boolean(ev.preExistingStar || entry.preExistingStar);
+        entry.unverifiedVisibility = false;
         if (entry.useCount === 0) {
-          entry.useCount = 1;
+          entry.useCount = Math.max(1, entry.notes.length);
         }
-        addNote();
-        apiStarTimestamps.push(Date.parse(ev.ts));
+        if (!entry.preExistingStar) {
+          apiStarTimestamps.push(Date.parse(ev.ts));
+        }
         break;
       }
       case 'undone': {
         entry.status = 'undone';
         entry.starredAt = null;
+        entry.lastActiveAt = null;
+        entry.lastEventSeq = seq;
         entry.queuedReasonCode = null;
+        entry.preExistingStar = false;
+        entry.unverifiedVisibility = false;
         entry.useCount = 0;
         entry.projects = [];
         entry.notes = [];
+        entry.history = [];
         break;
       }
       case 'dropped': {
-        if (entry.status === 'queued') {
+        if (entry.status === 'queued' || entry.status === 'unknown') {
           entry.status = 'dropped';
+          entry.starredAt = null;
+          entry.lastActiveAt = null;
+          entry.lastEventSeq = seq;
           entry.queuedReasonCode = null;
+          entry.preExistingStar = false;
+          entry.unverifiedVisibility = false;
           entry.useCount = 0;
           entry.projects = [];
           entry.notes = [];
+          entry.history = [];
         }
         break;
       }
@@ -249,8 +602,55 @@ export function materializeLedger(starbackHome) {
   return {
     events,
     repos,
+    aliases,
     apiStarTimestamps: apiStarTimestamps.filter((n) => Number.isFinite(n))
   };
+}
+
+export function buildAttributionTimeline(state, filterProject = null) {
+  const items = [];
+  for (const entry of state.repos.values()) {
+    if (entry.status !== 'starred' && entry.status !== 'queued') continue;
+    const matchingHistory = filterProject
+      ? entry.history.filter((h) => h.project === filterProject)
+      : entry.history;
+
+    if (matchingHistory.length === 0) {
+      if (!filterProject) {
+        items.push({
+          ts: entry.starredAt || entry.lastSeenAt,
+          seq: entry.lastEventSeq,
+          status: entry.status,
+          repo: entry.repo,
+          key: entry.key,
+          project: '',
+          why: '',
+          agent: null,
+          useCount: entry.useCount,
+          unverifiedVisibility: entry.unverifiedVisibility
+        });
+      }
+      continue;
+    }
+
+    for (const h of matchingHistory) {
+      items.push({
+        ts: h.ts,
+        seq: h.seq,
+        status: entry.status,
+        repo: entry.repo,
+        key: entry.key,
+        project: h.project,
+        why: h.why,
+        agent: h.agent,
+        useCount: filterProject ? matchingHistory.length : entry.useCount,
+        unverifiedVisibility: entry.unverifiedVisibility
+      });
+    }
+  }
+
+  items.sort((a, b) => (b.ts || '').localeCompare(a.ts || '') || b.seq - a.seq);
+  return items;
 }
 
 export function countRecentWindowStars(apiStarTimestamps, windowMinutes, nowMs = Date.now()) {
@@ -258,11 +658,36 @@ export function countRecentWindowStars(apiStarTimestamps, windowMinutes, nowMs =
   return apiStarTimestamps.filter((ts) => ts >= cutoff).length;
 }
 
-export function formatMarkdownExport(state, filterProject = null) {
+export function scopeStarredEntriesForExport(state, filterProject = null) {
   const starred = Array.from(state.repos.values())
     .filter((entry) => entry.status === 'starred')
     .filter((entry) => !filterProject || entry.projects.includes(filterProject))
     .sort((a, b) => (a.starredAt || '').localeCompare(b.starredAt || ''));
+
+  return starred.map((entry) => {
+    const notes = filterProject
+      ? entry.notes.filter((n) => n.project === filterProject)
+      : entry.notes.map((n) => ({ ...n }));
+    const projects = filterProject ? [filterProject] : [...entry.projects];
+    const useCount = filterProject ? Math.max(1, notes.length) : entry.useCount;
+
+    return {
+      key: entry.key,
+      repo: entry.repo,
+      status: entry.status,
+      useCount,
+      firstSeenAt: notes[0]?.ts || entry.firstSeenAt,
+      lastSeenAt: notes.at(-1)?.ts || entry.lastSeenAt,
+      starredAt: entry.starredAt,
+      preExistingStar: entry.preExistingStar,
+      projects,
+      notes
+    };
+  });
+}
+
+export function formatMarkdownExport(state, filterProject = null) {
+  const starred = scopeStarredEntriesForExport(state, filterProject);
 
   const heading = filterProject
     ? `## Open Source Acknowledgments (${filterProject})`
@@ -280,11 +705,8 @@ export function formatMarkdownExport(state, filterProject = null) {
   ];
 
   for (const item of starred) {
-    const relevantNotes = filterProject
-      ? item.notes.filter((n) => !n.project || n.project === filterProject)
-      : item.notes;
     const summary =
-      relevantNotes.map((n) => n.why).filter(Boolean).join('; ') ||
+      item.notes.map((n) => n.why).filter(Boolean).join('; ') ||
       'Referenced during AI-assisted development';
     lines.push(`- [${item.repo}](https://github.com/${item.repo}) — ${summary}`);
   }

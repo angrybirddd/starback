@@ -1,7 +1,7 @@
 {
   "name": "star-back",
-  "version": "0.1.0",
-  "description": "Teach every AI coding agent a good habit: when open-source code or ideas on GitHub help solve your task, star the repo back.",
+  "version": "0.2.0",
+  "description": "Teach every AI coding agent a good habit: when public open-source code or ideas on GitHub help solve your task, star the repo back.",
   "type": "module",
   "license": "MIT",
   "author": "angrybirddd",
@@ -44,6 +44,10 @@
     "codex",
     "cursor",
     "antigravity",
-    "mcp"
+    "windsurf",
+    "cline",
+    "roo-code",
+    "trae",
+    "copilot"
   ]
 }

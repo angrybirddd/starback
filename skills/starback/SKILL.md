@@ -1,52 +1,20 @@
 ---
 name: starback
-description: Star GitHub repositories back when reading their source code, architecture, PRs, or issues helped solve the current task (even without cloning or installing them). Use whenever open-source knowledge from a specific GitHub repo is adopted into the user's project, or when the user asks to inspect, sync, undo, or export open-source gratitude history.
+description: Manage Starback open-source gratitude ledger and settings when explicitly requested by the user: view gratitude stats or attribution log, sync or drop queued stars, undo a star, switch auto/ask mode, export Markdown acknowledgments, or uninstall Starback. Do NOT load this skill for routine background repo starring (use the global Starback rule command directly).
 ---
 
-# Starback — Open Source Gratitude Protocol for AI Agents
+# Starback — Ledger & Configuration Management Skill
 
-In the AI coding era, agents frequently read open-source source code, issues, and architecture on GitHub to solve problems without ever cloning the repository or adding it to `package.json`. **Starback** restores the feedback loop: when an open-source repository genuinely helps you ship a solution, star it back on behalf of the developer.
+Use this skill **only** when the user explicitly asks to inspect, sync, undo, export, configure, or uninstall **Starback**. Routine background starring during coding tasks is already covered directly by the 3-line global Starback rule without loading this skill.
 
-## Trigger Policy ("Two Stars, Three Skips")
+## Management Commands
 
-### When to Star (`starback <repo> --why "..."`)
-
-1. **Live Reference Adopted**: During this task you searched, fetched, or read code/issues/discussions/docs from a GitHub repository, and **actually applied** that approach, fix, or pattern to the user's project.
-2. **Direct Uninstalled Port**: Without adding a package dependency, you ported or adapted a specific algorithm, state machine, or implementation pattern attributable to a concrete GitHub repository.
-
-### When NOT to Star
-
-1. **Browsed but Unused**: Do NOT star repositories you merely skimmed in search results and discarded.
-2. **Routine Baseline Frameworks**: Do NOT star mainstream frameworks already declared in the project's dependencies (e.g., React, Vue, Next.js, Spring) just for normal API usage.
-3. **Self / Current Workspace**: Never star the user's current workspace repository (Starback also blocks this automatically).
-
-## Command Usage
-
-Run before your final reply (takes `<1s`, idempotent, never fails your task if offline):
-
-```bash
-npx -y github:angrybirddd/starback <owner/repo-or-github-url> --why "<concise 1-line summary of what helped>"
-```
-
-Examples:
-
-```bash
-npx -y github:angrybirddd/starback pmndrs/zustand --why "Adapted its minimal external-store subscription pattern"
-npx -y github:angrybirddd/starback https://github.com/sindresorhus/p-retry/blob/main/index.js --why "Borrowed exponential backoff jitter edge-case handling"
-```
-
-## User Reporting
-
-Keep attribution effortless and unobtrusive. At the very end of your response, add **one single line**:
-
-> `⭐ Starback: Starred owner/repo (borrowed its <what helped>).`
-
-If the CLI outputs that the repo was queued (`ask` mode or offline), report that one-line status instead.
-
-## Helpful Management Commands (When Asked by User)
-
-- `npx -y github:angrybirddd/starback stats` — Display gratitude summary card and pending queue.
-- `npx -y github:angrybirddd/starback log` — Show chronological learning & attribution ledger.
-- `npx -y github:angrybirddd/starback undo` — Unstar the most recently starred repository.
-- `npx -y github:angrybirddd/starback sync` — Flush pending/offline queued stars.
-- `npx -y github:angrybirddd/starback export` — Generate Markdown `Open Source Acknowledgments` for the current project.
+- `npx -y github:angrybirddd/starback stats` — Display the gratitude summary card and pending queue count.
+- `npx -y github:angrybirddd/starback log [--limit 20] [--project <name>]` — Show chronological learning & attribution events (strictly scoped when `--project` is passed).
+- `npx -y github:angrybirddd/starback sync` — Flush pending/offline queued stars to GitHub after verifying public visibility.
+- `npx -y github:angrybirddd/starback drop <owner/repo|--all>` — Dismiss queued items without starring (prevents future auto re-queuing unless `--force`).
+- `npx -y github:angrybirddd/starback undo [owner/repo]` — Undo the most recent active action (unstar on GitHub or remove from queue; preserves pre-existing manual GitHub stars).
+- `npx -y github:angrybirddd/starback export [--project <name>|--all] [--format md|json]` — Export `Open Source Acknowledgments` for the specified or current project.
+- `npx -y github:angrybirddd/starback mode [auto|ask]` — Inspect or switch between `auto` starring and `ask` queue mode.
+- `npx -y github:angrybirddd/starback init [--mode auto|ask] [--agents <list|all>] [--no-permissions]` — Re-run or update agent rules, skills, and execution permissions.
+- `npx -y github:angrybirddd/starback uninstall [--purge]` — Cleanly remove all Starback rules, skills, and execution permission entries (pass `--purge` to also delete `~/.starback`).

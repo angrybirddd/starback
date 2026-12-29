@@ -9,17 +9,25 @@ import {
 } from '../src/agents.mjs';
 import {
   getAuthenticatedUser,
+  inspectRepository,
+  isRepositoryStarred,
+  resolveGhBinary,
   starRepository,
   unstarRepository
 } from '../src/github.mjs';
 import {
   appendLedgerEvent,
+  buildAttributionTimeline,
   countRecentWindowStars,
   formatMarkdownExport,
+  isReadOnlyFsError,
   loadConfig,
   materializeLedger,
+  purgeRepoFromLedger,
+  resolveLedgerRepoEntry,
   resolvePaths,
   saveConfig,
+  scopeStarredEntriesForExport,
   validateConfig
 } from '../src/ledger.mjs';
 import {
@@ -37,38 +45,43 @@ const SUBCOMMANDS = new Set([
   'star',
   'undo',
   'stats',
-  'status',
   'log',
   'sync',
   'drop',
   'export',
   'mode',
-  'config',
   'uninstall',
   'help'
 ]);
+
+const SUPPORTED_AGENTS_LIST =
+  'claude,codex,cursor,antigravity,gemini-cli,windsurf,opencode,cline,roo,trae,copilot,all';
 
 function printHelp() {
   console.log(`Starback — Open-source gratitude habit for AI coding agents
 
 Usage:
-  starback init [--mode auto|ask] [--agents <list|all>]   Install habit & skill into your AI agents
-  starback <owner/repo|url> --why "<what helped>"         Star a helpful GitHub repo (idempotent)
-  starback undo [owner/repo]                              Unstar the latest (or specified) repo
+  starback init [--mode auto|ask] [--agents <list|all>] [--no-permissions]
+                                                          Install habit & skill into your AI agents
+  starback <owner/repo|url> --why "<what helped>"         Star a helpful public GitHub repo (idempotent)
+  starback undo [owner/repo]                              Undo the latest active star or queued item
   starback stats                                          Show gratitude stats card & pending queue
-  starback log [--limit 20] [--project <name>]            List attribution history
-  starback sync                                           Star all queued repos (ask/offline backlog)
+  starback log [--limit 20] [--project <name>]            List chronological attribution history
+  starback sync                                           Verify & star all queued repos
   starback drop <owner/repo|--all>                        Dismiss queued repo(s) without starring
-  starback export [--project <name>]                      Export Markdown acknowledgments
-  starback mode <auto|ask>                                Switch default starring mode
-  starback uninstall [--purge]                            Cleanly remove AI rules & skills
+  starback export [--project <name>|--all] [--format md|json]
+                                                          Export project acknowledgments
+  starback mode [auto|ask]                                Inspect or switch default starring mode
+  starback uninstall [--purge]                            Cleanly remove AI rules, skills & permissions
 
 Options:
   --why, -m <text>       1-line summary of what was learned or borrowed
   --project, -p <name>   Override detected current project name
   --agent <name>         Optional agent identifier for ledger attribution
-  --force                Bypass previously-undone or window rate guard
-  --allow-self           Allow starring repositories owned by your own GitHub user
+  --agents <list|all>    Target specific agents (${SUPPORTED_AGENTS_LIST})
+  --no-permissions       Skip writing Codex/Claude execution allow-rules during init
+  --force                Bypass previously-undone/dropped or window rate guard
+  --allow-self           Allow starring repositories owned by your own GitHub account/org
   --json                 Output machine-readable JSON
   --help, -h             Show this help message
 `);
@@ -81,7 +94,6 @@ function normalizeSingleLine(text) {
 const STRING_FLAG_CANONICAL = new Map([
   ['--why', '--why'],
   ['-m', '--why'],
-  ['--reason', '--reason'],
   ['--project', '--project'],
   ['-p', '--project'],
   ['--agent', '--agent'],
@@ -90,6 +102,15 @@ const STRING_FLAG_CANONICAL = new Map([
   ['--limit', '--limit'],
   ['--format', '--format']
 ]);
+
+function isBlockedAsImplicitFlagValue(token) {
+  if (typeof token !== 'string') return false;
+  if (token === '--') return true;
+  if (token.startsWith('--')) return true;
+  if (STRING_FLAG_CANONICAL.has(token)) return true;
+  if (token === '-v') return true;
+  return false;
+}
 
 function normalizeFlagArgs(args) {
   const out = [];
@@ -100,7 +121,7 @@ function normalizeFlagArgs(args) {
       break;
     }
     const canonical = STRING_FLAG_CANONICAL.get(arg);
-    if (canonical && i + 1 < args.length) {
+    if (canonical && i + 1 < args.length && !isBlockedAsImplicitFlagValue(args[i + 1])) {
       out.push(`${canonical}=${args[i + 1]}`);
       i += 1;
       continue;
@@ -110,18 +131,65 @@ function normalizeFlagArgs(args) {
   return out;
 }
 
-function hasHelpFlag(args) {
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === '--') break;
+function detectCliEnvelope(argv) {
+  let hasHelp = false;
+  let hasJson = false;
+  let hasVersion = false;
+  let firstPositionalIdx = -1;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--') {
+      if (firstPositionalIdx === -1 && i + 1 < argv.length) {
+        firstPositionalIdx = i + 1;
+      }
+      break;
+    }
     if (STRING_FLAG_CANONICAL.has(arg)) {
-      i += 1;
+      const next = argv[i + 1];
+      if (arg === '--format' && next === 'json') {
+        hasJson = true;
+      }
+      if (i + 1 < argv.length && !isBlockedAsImplicitFlagValue(next)) {
+        i += 1;
+      }
       continue;
     }
-    if (arg === '--help' || arg === '-h') return true;
+    if (arg.startsWith('--format=')) {
+      if (arg.slice('--format='.length) === 'json') {
+        hasJson = true;
+      }
+      continue;
+    }
+    if (arg.includes('=') && STRING_FLAG_CANONICAL.has(arg.slice(0, arg.indexOf('=')))) {
+      continue;
+    }
+    if (arg === '--help' || arg === '-h') {
+      hasHelp = true;
+      continue;
+    }
+    if (arg === '--json') {
+      hasJson = true;
+      continue;
+    }
+    if (arg === '--version' || arg === '-v') {
+      hasVersion = true;
+      continue;
+    }
+    if (!arg.startsWith('-') && firstPositionalIdx === -1) {
+      firstPositionalIdx = i;
+    }
   }
-  return false;
+
+  return {
+    hasHelp,
+    hasJson,
+    hasVersion,
+    firstPositionalIdx,
+    firstPositional: firstPositionalIdx !== -1 ? argv[firstPositionalIdx] : null
+  };
 }
+
 function outputResult(jsonMode, payload, textMessage) {
   if (jsonMode) {
     console.log(JSON.stringify(payload));
@@ -130,12 +198,49 @@ function outputResult(jsonMode, payload, textMessage) {
   }
 }
 
+function emitError(jsonMode, message, code = 'ERROR') {
+  console.error(`Starback error: ${message}`);
+  if (jsonMode) {
+    console.log(JSON.stringify({ ok: false, code, error: message }));
+  }
+}
+
+function tryAppendLedgerInStar(starbackHome, event) {
+  try {
+    appendLedgerEvent(starbackHome, event);
+    return { persisted: true, warning: null };
+  } catch (err) {
+    if (isReadOnlyFsError(err)) {
+      return {
+        persisted: false,
+        warning: `Read-only sandbox (${err.code}); ledger write skipped.`
+      };
+    }
+    throw err;
+  }
+}
+
+function attachSandboxPersistence(payload, textMessage, persistRes) {
+  if (persistRes.persisted) {
+    return { payload, textMessage };
+  }
+  return {
+    payload: {
+      ...payload,
+      ledgerPersisted: false,
+      warning: persistRes.warning
+    },
+    textMessage: `${textMessage} [${persistRes.warning}]`
+  };
+}
+
 async function handleInit(args, env) {
   const { values } = parseArgs({
     args,
     options: {
       mode: { type: 'string' },
       agents: { type: 'string' },
+      'no-permissions': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false }
     },
@@ -143,9 +248,13 @@ async function handleInit(args, env) {
   });
 
   const paths = resolvePaths(env);
-  const requestedAgents = values.agents
-    ? values.agents.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
-    : null;
+  const requestedAgents =
+    values.agents !== undefined
+      ? values.agents
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      : null;
 
   let config = loadConfig(paths.starbackHome);
   if (values.mode) {
@@ -160,15 +269,28 @@ async function handleInit(args, env) {
   const installReport = installForAgents({
     env,
     requestedAgents,
-    dryRun: values['dry-run']
+    dryRun: values['dry-run'],
+    allowPermissions: !values['no-permissions']
   });
   const auth = await getAuthenticatedUser(env, {
     refresh: !values['dry-run'],
     persistCache: !values['dry-run']
   });
+  const ghAvailable = Boolean(resolveGhBinary(env));
 
   if (values.json) {
-    console.log(JSON.stringify({ ok: true, config, auth, ...installReport }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          config,
+          auth: { ...auth, ghInstalled: ghAvailable },
+          ...installReport
+        },
+        null,
+        2
+      )
+    );
     return 0;
   }
 
@@ -181,20 +303,44 @@ async function handleInit(args, env) {
   console.log(`  Runtime CLI: ${installReport.cliCommand}`);
   if (auth.ok) {
     console.log(`  GitHub Auth: @${auth.login} (via ${auth.via})`);
+  } else if (ghAvailable) {
+    console.log(
+      '  GitHub Auth: not logged in yet (run "gh auth login" or set GITHUB_TOKEN; stars will queue safely offline)'
+    );
   } else {
-    console.log('  GitHub Auth: not logged in yet (run "gh auth login" or set GITHUB_TOKEN; stars will queue safely offline)');
+    console.log(
+      '  GitHub Auth: not configured yet (export GITHUB_TOKEN, or install GitHub CLI https://cli.github.com and run "gh auth login"; stars will queue safely offline)'
+    );
   }
 
   console.log('');
   if (installReport.configuredAgents.length === 0) {
     console.log(`  Universal skill installed at: ${installReport.universalSkillPath}`);
-    console.log('  No agent home folders detected automatically. Use "--agents claude,codex,cursor,..." to pre-seed.');
+    console.log(
+      '  No installed agent folders detected automatically. Pass "--agents claude,codex,cursor,..." (or "--agents all" to pre-seed all supported agents).'
+    );
   } else {
-    console.log(`  Installed habit + skill for ${installReport.configuredAgents.length} AI agent(s):`);
+    const scopeNote = installReport.preSeededAll
+      ? ' (pre-seeded all supported AI agents via "--agents all")'
+      : '';
+    console.log(
+      `  Installed habit + skill for ${installReport.configuredAgents.length} AI agent(s)${scopeNote}:`
+    );
     for (const ag of installReport.configuredAgents) {
       console.log(`    ✓ ${ag.label.padEnd(20)} → ${ag.rulePath}`);
     }
   }
+
+  if (installReport.configuredPermissions.length > 0) {
+    console.log('  Zero-prompt CLI permissions:');
+    for (const perm of installReport.configuredPermissions) {
+      console.log(`    ✓ ${perm.agent.padEnd(20)} → ${perm.path}`);
+    }
+  }
+  for (const warn of installReport.permissionWarnings) {
+    console.error(`  ⚠ ${warn}`);
+  }
+
   return 0;
 }
 
@@ -203,7 +349,6 @@ async function handleStar(args, env) {
     args,
     options: {
       why: { type: 'string', short: 'm' },
-      reason: { type: 'string' },
       project: { type: 'string', short: 'p' },
       agent: { type: 'string' },
       force: { type: 'boolean', default: false },
@@ -217,9 +362,14 @@ async function handleStar(args, env) {
   if (positionals.length === 0) {
     throw new StarbackInputError('Missing repository target. Usage: starback <owner/repo> --why "<reason>"');
   }
+  if (positionals.length > 1) {
+    throw new StarbackInputError(
+      `Unexpected extra positional argument "${positionals[1]}". Pass one repository and --why "<reason>".`
+    );
+  }
 
   const target = parseRepoTarget(positionals[0]);
-  const why = normalizeSingleLine(values.why ?? values.reason ?? positionals.slice(1).join(' '));
+  const why = normalizeSingleLine(values.why);
   if (!why) {
     throw new StarbackInputError(
       `Please provide --why "<what you learned or borrowed>" so the user knows why ${target.fullName} earned a star.`
@@ -227,12 +377,34 @@ async function handleStar(args, env) {
   }
 
   const paths = resolvePaths(env);
-  const config = loadConfig(paths.starbackHome);
+  let config;
+  let state;
+  try {
+    config = loadConfig(paths.starbackHome);
+    state = materializeLedger(paths.starbackHome);
+  } catch (err) {
+    if (isReadOnlyFsError(err)) {
+      outputResult(
+        values.json,
+        {
+          ok: true,
+          outcome: 'skipped',
+          reason: 'sandbox_restricted',
+          repo: target.fullName,
+          warning: `Sandbox blocked access to ${paths.starbackHome} (${err.code}).`
+        },
+        `⚠ Starback: Skipped ${target.fullName} in restricted sandbox (${err.code}).`
+      );
+      return 0;
+    }
+    throw err;
+  }
+
   const ws = detectWorkspaceContext(process.cwd());
   const project = normalizeSingleLine(values.project || ws.projectName);
   const agent = values.agent ? normalizeSingleLine(values.agent) : null;
 
-  // Guard 1: Current workspace's own origin repo
+  // Local Guard 1: Current workspace's own git remote(s)
   if (!values['allow-self'] && ws.originRepoKeys.has(target.key)) {
     outputResult(
       values.json,
@@ -242,40 +414,54 @@ async function handleStar(args, env) {
     return 0;
   }
 
-  const state = materializeLedger(paths.starbackHome);
-  const existing = state.repos.get(target.key);
+  const localExisting = resolveLedgerRepoEntry(state, target.key);
 
-  // Guard 2: Already starred -> idempotent reuse record without hitting GitHub API
-  if (existing && existing.status === 'starred') {
-    const canonicalRepo = existing.repo || target.fullName;
-    appendLedgerEvent(paths.starbackHome, {
+  // Local Guard 2: Already starred in ledger (including known renamed aliases)
+  if (localExisting && localExisting.status === 'starred') {
+    const canonicalRepo = localExisting.repo || target.fullName;
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
       action: 'reused',
       repo: canonicalRepo,
-      key: target.key,
+      key: localExisting.key,
+      aliasKey: localExisting.key !== target.key ? target.key : null,
       why,
       project,
       agent
     });
-    const nextCount = existing.useCount + 1;
-    outputResult(
-      values.json,
+    const alreadyHasNote = localExisting.notes.some(
+      (n) => n.project === project && n.why === why
+    );
+    const nextCount = alreadyHasNote ? localExisting.useCount : localExisting.useCount + 1;
+    const out = attachSandboxPersistence(
       { ok: true, outcome: 'already_starred', repo: canonicalRepo, useCount: nextCount, project, why },
-      `⭐ Starback: ${canonicalRepo} already starred (logged reference #${nextCount} in ${project}: "${why}").`
+      `⭐ Starback: ${canonicalRepo} already starred (logged reference #${nextCount} in ${project}: "${why}").`,
+      persistRes
     );
+    outputResult(values.json, out.payload, out.textMessage);
     return 0;
   }
 
-  // Guard 3: Previously undone by user -> respect user decision unless --force
-  if (existing && existing.status === 'undone' && !values.force) {
+  // Local Guard 3: Previously undone or dropped by user
+  if (
+    localExisting &&
+    (localExisting.status === 'undone' || localExisting.status === 'dropped') &&
+    !values.force
+  ) {
+    const reason =
+      localExisting.status === 'undone' ? 'previously_undone' : 'previously_dropped';
+    const verb =
+      localExisting.status === 'undone'
+        ? 'previously unstarred via "starback undo"'
+        : 'previously dismissed via "starback drop"';
     outputResult(
       values.json,
-      { ok: true, outcome: 'skipped', reason: 'previously_undone', repo: target.fullName },
-      `↩ Starback: Skipped ${target.fullName} (previously unstarred via "starback undo"; pass --force to re-star).`
+      { ok: true, outcome: 'skipped', reason, repo: localExisting.repo || target.fullName },
+      `↩ Starback: Skipped ${localExisting.repo || target.fullName} (${verb}; pass --force to re-star).`
     );
     return 0;
   }
 
-  // Guard 4: Self-owned repository check (when authenticated user is available)
+  // Local Guard 4: Self-owned repository check (when authenticated user is available)
   const auth = await getAuthenticatedUser(env);
   if (
     !values['allow-self'] &&
@@ -290,71 +476,344 @@ async function handleStar(args, env) {
     return 0;
   }
 
-  // Ask mode -> queue for explicit user confirmation
-  if (config.mode === 'ask' && !values.force) {
-    appendLedgerEvent(paths.starbackHome, {
+  // Online Preflight: Verify repository exists, is strictly public, and resolve canonical full_name
+  const inspectRes = await inspectRepository(target.fullName, env);
+
+  if (!inspectRes.ok) {
+    if (inspectRes.kind === 'not_found') {
+      outputResult(
+        values.json,
+        { ok: false, outcome: 'not_found', repo: target.fullName, message: inspectRes.message },
+        `⚠ Starback: Repository ${target.fullName} was not found on GitHub (not starred).`
+      );
+      return 0;
+    }
+
+    if (inspectRes.kind === 'forbidden') {
+      outputResult(
+        values.json,
+        { ok: false, outcome: 'forbidden', repo: target.fullName, message: inspectRes.message },
+        `⚠ Starback: Permission denied when inspecting ${target.fullName} (${inspectRes.message}).`
+      );
+      return 0;
+    }
+
+    // Offline / unauthenticated / API rate-limited during preflight:
+    // Never risk writing an unverified sibling corporate repo to disk while offline.
+    if (!values['allow-self'] && ws.workspaceOwners.has(target.owner.toLowerCase())) {
+      outputResult(
+        values.json,
+        {
+          ok: true,
+          outcome: 'skipped',
+          reason: 'unverified_same_org',
+          repo: target.fullName
+        },
+        `↩ Starback: Skipped ${target.fullName} (cannot verify public visibility offline for workspace owner "${target.owner}").`
+      );
+      return 0;
+    }
+
+    const fallbackReason =
+      inspectRes.kind === 'rate_limited'
+        ? 'rate_limit'
+        : config.mode === 'ask' && !values.force
+          ? 'ask_mode'
+          : 'offline';
+
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
       action: 'queued',
       repo: target.fullName,
       key: target.key,
       why,
       project,
       agent,
-      reasonCode: 'ask_mode'
+      reasonCode: fallbackReason,
+      unverifiedVisibility: true
     });
+
+    const msg =
+      fallbackReason === 'ask_mode'
+        ? `📝 Starback (ask mode): Queued ${target.fullName} — "${why}". Run "starback sync" to verify & star.`
+        : `⏳ Starback: Offline or unauthenticated; queued ${target.fullName} ("starback sync" to flush later).`;
+
+    const out = attachSandboxPersistence(
+      {
+        ok: true,
+        outcome: 'queued',
+        reason: fallbackReason,
+        unverifiedVisibility: true,
+        repo: target.fullName,
+        project,
+        why
+      },
+      msg,
+      persistRes
+    );
+    outputResult(values.json, out.payload, out.textMessage);
+    return 0;
+  }
+
+  // Zero-leak private / internal repository guard: NEVER write to ledger
+  // (and scrub any prior unverified offline entry for this repo if present)
+  if (inspectRes.isPrivate) {
+    try {
+      purgeRepoFromLedger(paths.starbackHome, [
+        target.key,
+        inspectRes.fullName.toLowerCase()
+      ]);
+    } catch (err) {
+      if (!isReadOnlyFsError(err)) throw err;
+    }
     outputResult(
       values.json,
-      { ok: true, outcome: 'queued', reason: 'ask_mode', repo: target.fullName, project, why },
-      `📝 Starback (ask mode): Queued ${target.fullName} — "${why}". Run "starback sync" to confirm & star.`
+      { ok: true, outcome: 'skipped', reason: 'private_repo', repo: target.fullName },
+      `↩ Starback: Skipped ${target.fullName} (private/internal repository — nothing written to ledger).`
     );
+    return 0;
+  }
+
+  // Re-evaluate all guards against canonical repository identity (handles 301 renames/transfers)
+  const canonicalTarget = parseRepoTarget(inspectRes.fullName);
+  const aliasKey = canonicalTarget.key !== target.key ? target.key : null;
+
+  if (!values['allow-self'] && ws.originRepoKeys.has(canonicalTarget.key)) {
+    outputResult(
+      values.json,
+      { ok: true, outcome: 'skipped', reason: 'current_project', repo: canonicalTarget.fullName },
+      `↩ Starback: Skipped ${canonicalTarget.fullName} (matches current workspace git remote).`
+    );
+    return 0;
+  }
+
+  if (
+    !values['allow-self'] &&
+    auth.ok &&
+    auth.login.toLowerCase() === canonicalTarget.owner.toLowerCase()
+  ) {
+    outputResult(
+      values.json,
+      { ok: true, outcome: 'skipped', reason: 'own_repo', repo: canonicalTarget.fullName },
+      `↩ Starback: Skipped ${canonicalTarget.fullName} (owned by your GitHub account @${auth.login}).`
+    );
+    return 0;
+  }
+
+  const canonicalExisting = resolveLedgerRepoEntry(state, canonicalTarget.key);
+  if (canonicalExisting && canonicalExisting.status === 'starred') {
+    const canonicalRepo = canonicalExisting.repo || canonicalTarget.fullName;
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
+      action: 'reused',
+      repo: canonicalRepo,
+      key: canonicalExisting.key,
+      aliasKey,
+      why,
+      project,
+      agent
+    });
+    const alreadyHasNote = canonicalExisting.notes.some(
+      (n) => n.project === project && n.why === why
+    );
+    const nextCount = alreadyHasNote
+      ? canonicalExisting.useCount
+      : canonicalExisting.useCount + 1;
+    const out = attachSandboxPersistence(
+      { ok: true, outcome: 'already_starred', repo: canonicalRepo, useCount: nextCount, project, why },
+      `⭐ Starback: ${canonicalRepo} already starred (logged reference #${nextCount} in ${project}: "${why}").`,
+      persistRes
+    );
+    outputResult(values.json, out.payload, out.textMessage);
+    return 0;
+  }
+
+  if (
+    canonicalExisting &&
+    (canonicalExisting.status === 'undone' || canonicalExisting.status === 'dropped') &&
+    !values.force
+  ) {
+    const reason =
+      canonicalExisting.status === 'undone' ? 'previously_undone' : 'previously_dropped';
+    const verb =
+      canonicalExisting.status === 'undone'
+        ? 'previously unstarred via "starback undo"'
+        : 'previously dismissed via "starback drop"';
+    outputResult(
+      values.json,
+      { ok: true, outcome: 'skipped', reason, repo: canonicalTarget.fullName },
+      `↩ Starback: Skipped ${canonicalTarget.fullName} (${verb}; pass --force to re-star).`
+    );
+    return 0;
+  }
+
+  // Ask mode (visibility verified as public) -> queue for explicit user confirmation
+  if (config.mode === 'ask' && !values.force) {
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
+      action: 'queued',
+      repo: canonicalTarget.fullName,
+      key: canonicalTarget.key,
+      aliasKey,
+      why,
+      project,
+      agent,
+      reasonCode: 'ask_mode',
+      unverifiedVisibility: false
+    });
+    const out = attachSandboxPersistence(
+      {
+        ok: true,
+        outcome: 'queued',
+        reason: 'ask_mode',
+        repo: canonicalTarget.fullName,
+        project,
+        why
+      },
+      `📝 Starback (ask mode): Queued ${canonicalTarget.fullName} — "${why}". Run "starback sync" to confirm & star.`,
+      persistRes
+    );
+    outputResult(values.json, out.payload, out.textMessage);
+    return 0;
+  }
+
+  // Pre-existing manual GitHub Star check: preserve user's prior manual star & skip rate-limit quota
+  const preStarCheck = await isRepositoryStarred(canonicalTarget.fullName, env);
+  if (!preStarCheck.ok) {
+    if (preStarCheck.kind === 'forbidden') {
+      outputResult(
+        values.json,
+        {
+          ok: false,
+          outcome: 'forbidden',
+          repo: canonicalTarget.fullName,
+          message: preStarCheck.message
+        },
+        `⚠ Starback: Permission denied when checking ${canonicalTarget.fullName} (${preStarCheck.message}).`
+      );
+      return 0;
+    }
+
+    const qReason = preStarCheck.kind === 'rate_limited' ? 'rate_limit' : 'offline';
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
+      action: 'queued',
+      repo: canonicalTarget.fullName,
+      key: canonicalTarget.key,
+      aliasKey,
+      why,
+      project,
+      agent,
+      reasonCode: qReason,
+      unverifiedVisibility: false
+    });
+    const out = attachSandboxPersistence(
+      {
+        ok: true,
+        outcome: 'queued',
+        reason: qReason,
+        repo: canonicalTarget.fullName,
+        project,
+        why
+      },
+      `⏳ Starback: Queued ${canonicalTarget.fullName} (${qReason}; "starback sync" to flush later).`,
+      persistRes
+    );
+    outputResult(values.json, out.payload, out.textMessage);
+    return 0;
+  }
+
+  if (preStarCheck.starred) {
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
+      action: 'starred',
+      repo: canonicalTarget.fullName,
+      key: canonicalTarget.key,
+      aliasKey,
+      why,
+      project,
+      agent,
+      reasonCode: 'pre_existing',
+      preExistingStar: true
+    });
+    const out = attachSandboxPersistence(
+      {
+        ok: true,
+        outcome: 'starred',
+        preExistingStar: true,
+        via: preStarCheck.via,
+        repo: canonicalTarget.fullName,
+        project,
+        why
+      },
+      `⭐ Starback: Recorded ${canonicalTarget.fullName} (already starred on your GitHub — pre-existing star preserved; ${project} — "${why}").`,
+      persistRes
+    );
+    outputResult(values.json, out.payload, out.textMessage);
     return 0;
   }
 
   // Guard 5: Window rate cap -> queue safely instead of hammering GitHub
   const recentStars = countRecentWindowStars(state.apiStarTimestamps, config.windowMinutes);
   if (!values.force && recentStars >= config.maxPerWindow) {
-    appendLedgerEvent(paths.starbackHome, {
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
       action: 'queued',
-      repo: target.fullName,
-      key: target.key,
+      repo: canonicalTarget.fullName,
+      key: canonicalTarget.key,
+      aliasKey,
       why,
       project,
       agent,
-      reasonCode: 'rate_limit'
+      reasonCode: 'rate_limit',
+      unverifiedVisibility: false
     });
-    outputResult(
-      values.json,
-      { ok: true, outcome: 'queued', reason: 'rate_limit', repo: target.fullName, project, why },
-      `⏳ Starback: Window cap (${config.maxPerWindow}/${config.windowMinutes}m) reached; queued ${target.fullName} for "starback sync".`
+    const out = attachSandboxPersistence(
+      {
+        ok: true,
+        outcome: 'queued',
+        reason: 'rate_limit',
+        repo: canonicalTarget.fullName,
+        project,
+        why
+      },
+      `⏳ Starback: Window cap (${config.maxPerWindow}/${config.windowMinutes}m) reached; queued ${canonicalTarget.fullName} for "starback sync".`,
+      persistRes
     );
+    outputResult(values.json, out.payload, out.textMessage);
     return 0;
   }
 
   // Execute live GitHub Star
-  const starRes = await starRepository(target.fullName, env);
+  const starRes = await starRepository(canonicalTarget.fullName, env);
   if (starRes.ok) {
-    appendLedgerEvent(paths.starbackHome, {
+    const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
       action: 'starred',
-      repo: target.fullName,
-      key: target.key,
+      repo: canonicalTarget.fullName,
+      key: canonicalTarget.key,
+      aliasKey,
       why,
       project,
       agent,
-      reasonCode: 'auto'
+      reasonCode: 'auto',
+      preExistingStar: false
     });
-    outputResult(
-      values.json,
-      { ok: true, outcome: 'starred', via: starRes.via, repo: target.fullName, project, why },
-      `⭐ Starback: Starred ${target.fullName} (${project} — "${why}").`
+    const out = attachSandboxPersistence(
+      {
+        ok: true,
+        outcome: 'starred',
+        preExistingStar: false,
+        via: starRes.via,
+        repo: canonicalTarget.fullName,
+        project,
+        why
+      },
+      `⭐ Starback: Starred ${canonicalTarget.fullName} (${project} — "${why}").`,
+      persistRes
     );
+    outputResult(values.json, out.payload, out.textMessage);
     return 0;
   }
 
-  // Do not queue hallucinated / nonexistent 404 repos or 403 forbidden targets
   if (starRes.kind === 'not_found') {
     outputResult(
       values.json,
-      { ok: false, outcome: 'not_found', repo: target.fullName, message: starRes.message },
-      `⚠ Starback: Repository ${target.fullName} was not found on GitHub (not starred).`
+      { ok: false, outcome: 'not_found', repo: canonicalTarget.fullName, message: starRes.message },
+      `⚠ Starback: Repository ${canonicalTarget.fullName} was not found on GitHub (not starred).`
     );
     return 0;
   }
@@ -362,27 +821,37 @@ async function handleStar(args, env) {
   if (starRes.kind === 'forbidden') {
     outputResult(
       values.json,
-      { ok: false, outcome: 'forbidden', repo: target.fullName, message: starRes.message },
-      `⚠ Starback: Permission denied when starring ${target.fullName} (${starRes.message}).`
+      { ok: false, outcome: 'forbidden', repo: canonicalTarget.fullName, message: starRes.message },
+      `⚠ Starback: Permission denied when starring ${canonicalTarget.fullName} (${starRes.message}).`
     );
     return 0;
   }
 
-  // Offline / unauthenticated fail-safe: queue locally without breaking AI's main workflow
-  appendLedgerEvent(paths.starbackHome, {
+  const failReason = starRes.kind === 'rate_limited' ? 'rate_limit' : 'offline';
+  const persistRes = tryAppendLedgerInStar(paths.starbackHome, {
     action: 'queued',
-    repo: target.fullName,
-    key: target.key,
+    repo: canonicalTarget.fullName,
+    key: canonicalTarget.key,
+    aliasKey,
     why,
     project,
     agent,
-    reasonCode: 'offline'
+    reasonCode: failReason,
+    unverifiedVisibility: false
   });
-  outputResult(
-    values.json,
-    { ok: true, outcome: 'queued', reason: 'offline', repo: target.fullName, project, why },
-    `⏳ Starback: Offline or unauthenticated; queued ${target.fullName} ("starback sync" to flush later).`
+  const out = attachSandboxPersistence(
+    {
+      ok: true,
+      outcome: 'queued',
+      reason: failReason,
+      repo: canonicalTarget.fullName,
+      project,
+      why
+    },
+    `⏳ Starback: Offline or rate-limited; queued ${canonicalTarget.fullName} ("starback sync" to flush later).`,
+    persistRes
   );
+  outputResult(values.json, out.payload, out.textMessage);
   return 0;
 }
 
@@ -396,32 +865,96 @@ async function handleUndo(args, env) {
     strict: true
   });
 
+  if (positionals.length > 1) {
+    throw new StarbackInputError('Usage: starback undo [owner/repo]');
+  }
+
   const paths = resolvePaths(env);
   const state = materializeLedger(paths.starbackHome);
 
   let targetEntry = null;
-  if (positionals.length > 0) {
+  if (positionals.length === 1) {
     const parsed = parseRepoTarget(positionals[0]);
-    const entry = state.repos.get(parsed.key);
-    if (!entry || entry.status !== 'starred') {
-      console.error(`Starback: ${parsed.fullName} is not currently marked as starred in your ledger.`);
+    const entry = resolveLedgerRepoEntry(state, parsed.key);
+    if (!entry || (entry.status !== 'starred' && entry.status !== 'queued')) {
+      emitError(
+        values.json,
+        `${parsed.fullName} is not currently starred or queued in your ledger.`,
+        'NOT_ACTIVE'
+      );
       return 1;
     }
     targetEntry = entry;
   } else {
-    const starredEntries = Array.from(state.repos.values())
-      .filter((e) => e.status === 'starred')
-      .sort((a, b) => (b.starredAt || '').localeCompare(a.starredAt || ''));
-    if (starredEntries.length === 0) {
-      console.error('Starback: Nothing to undo (no starred repositories in ledger).');
+    const activeEntries = Array.from(state.repos.values())
+      .filter((e) => e.status === 'starred' || e.status === 'queued')
+      .sort(
+        (a, b) =>
+          (b.lastActiveAt || b.lastSeenAt || '').localeCompare(
+            a.lastActiveAt || a.lastSeenAt || ''
+          ) || b.lastEventSeq - a.lastEventSeq
+      );
+    if (activeEntries.length === 0) {
+      emitError(
+        values.json,
+        'Nothing to undo (no starred or queued repositories in ledger).',
+        'EMPTY_LEDGER'
+      );
       return 1;
     }
-    targetEntry = starredEntries[0];
+    targetEntry = activeEntries[0];
+  }
+
+  if (targetEntry.status === 'queued') {
+    appendLedgerEvent(paths.starbackHome, {
+      action: 'undone',
+      repo: targetEntry.repo,
+      key: targetEntry.key,
+      reasonCode: 'undo_queued'
+    });
+    outputResult(
+      values.json,
+      {
+        ok: true,
+        outcome: 'undone',
+        previousStatus: 'queued',
+        githubUnstarred: false,
+        repo: targetEntry.repo
+      },
+      `↩ Starback: Removed queued ${targetEntry.repo} and marked as undone.`
+    );
+    return 0;
+  }
+
+  if (targetEntry.preExistingStar) {
+    appendLedgerEvent(paths.starbackHome, {
+      action: 'undone',
+      repo: targetEntry.repo,
+      key: targetEntry.key,
+      reasonCode: 'preserve_pre_existing_star'
+    });
+    outputResult(
+      values.json,
+      {
+        ok: true,
+        outcome: 'undone',
+        previousStatus: 'starred',
+        preExistingStar: true,
+        githubUnstarred: false,
+        repo: targetEntry.repo
+      },
+      `↩ Starback: Removed local attribution for ${targetEntry.repo} (preserved your pre-existing manual GitHub star).`
+    );
+    return 0;
   }
 
   const res = await unstarRepository(targetEntry.repo, env);
   if (!res.ok) {
-    console.error(`Starback: Failed to unstar ${targetEntry.repo} on GitHub: ${res.message}`);
+    emitError(
+      values.json,
+      `Failed to unstar ${targetEntry.repo} on GitHub: ${res.message}`,
+      'GITHUB_ERROR'
+    );
     return 1;
   }
 
@@ -433,7 +966,14 @@ async function handleUndo(args, env) {
 
   outputResult(
     values.json,
-    { ok: true, outcome: 'undone', repo: targetEntry.repo },
+    {
+      ok: true,
+      outcome: 'undone',
+      previousStatus: 'starred',
+      preExistingStar: false,
+      githubUnstarred: true,
+      repo: targetEntry.repo
+    },
     `↩ Starback: Unstarred ${targetEntry.repo} and marked as undone.`
   );
   return 0;
@@ -472,33 +1012,135 @@ async function handleSync(args, env) {
     return 0;
   }
 
+  const ws = detectWorkspaceContext(process.cwd());
   const auth = await getAuthenticatedUser(env);
   const synced = [];
   const skipped = [];
+  const skippedOwn = [];
+  const skippedOther = [];
   const failed = [];
+
   for (const item of queued) {
     const owner = item.repo.split('/')[0] || '';
-    if (!values['allow-self'] && auth.ok && owner.toLowerCase() === auth.login.toLowerCase()) {
+
+    // Fast skip before repo fetch if own GitHub user or current workspace remote
+    if (
+      !values['allow-self'] &&
+      (ws.originRepoKeys.has(item.key) ||
+        (auth.ok && owner.toLowerCase() === auth.login.toLowerCase()))
+    ) {
       appendLedgerEvent(paths.starbackHome, {
         action: 'dropped',
         repo: item.repo,
         key: item.key,
-        reasonCode: 'own_repo'
+        reasonCode: ws.originRepoKeys.has(item.key) ? 'current_project' : 'own_repo'
       });
       skipped.push(item.repo);
+      skippedOwn.push(item.repo);
       continue;
     }
 
-    const res = await starRepository(item.repo, env);
+    const inspectRes = await inspectRepository(item.repo, env);
+    if (!inspectRes.ok) {
+      if (inspectRes.kind === 'not_found') {
+        appendLedgerEvent(paths.starbackHome, {
+          action: 'dropped',
+          repo: item.repo,
+          key: item.key,
+          reasonCode: 'not_found'
+        });
+      }
+      failed.push({ repo: item.repo, kind: inspectRes.kind, message: inspectRes.message });
+      continue;
+    }
+
+    // If an offline-queued item turns out to be private/internal, scrub all traces from ledger.jsonl
+    if (inspectRes.isPrivate) {
+      purgeRepoFromLedger(paths.starbackHome, [item.key, inspectRes.fullName.toLowerCase()]);
+      skipped.push(item.repo);
+      skippedOther.push(item.repo);
+      continue;
+    }
+
+    const canonical = parseRepoTarget(inspectRes.fullName);
+    const previousKey = canonical.key !== item.key ? item.key : null;
+
+    if (
+      !values['allow-self'] &&
+      (ws.originRepoKeys.has(canonical.key) ||
+        (auth.ok && canonical.owner.toLowerCase() === auth.login.toLowerCase()))
+    ) {
+      appendLedgerEvent(paths.starbackHome, {
+        action: 'dropped',
+        repo: canonical.fullName,
+        key: item.key,
+        reasonCode: ws.originRepoKeys.has(canonical.key) ? 'current_project' : 'own_repo'
+      });
+      skipped.push(canonical.fullName);
+      skippedOwn.push(canonical.fullName);
+      continue;
+    }
+
+    // Check if canonical target was already undone/dropped under its new name
+    if (previousKey) {
+      const latestState = materializeLedger(paths.starbackHome, { silentWarnings: true });
+      const canonEntry = resolveLedgerRepoEntry(latestState, canonical.key);
+      if (canonEntry && (canonEntry.status === 'undone' || canonEntry.status === 'dropped')) {
+        appendLedgerEvent(paths.starbackHome, {
+          action: 'dropped',
+          repo: item.repo,
+          key: item.key,
+          reasonCode: canonEntry.status
+        });
+        skipped.push(canonical.fullName);
+        skippedOther.push(canonical.fullName);
+        continue;
+      }
+      if (canonEntry && canonEntry.status === 'starred') {
+        appendLedgerEvent(paths.starbackHome, {
+          action: 'synced',
+          repo: canonical.fullName,
+          key: canonical.key,
+          previousKey,
+          preExistingStar: canonEntry.preExistingStar
+        });
+        synced.push(canonical.fullName);
+        continue;
+      }
+    }
+
+    const preStarCheck = await isRepositoryStarred(canonical.fullName, env);
+    if (!preStarCheck.ok) {
+      failed.push({
+        repo: canonical.fullName,
+        kind: preStarCheck.kind,
+        message: preStarCheck.message
+      });
+      continue;
+    }
+
+    if (preStarCheck.starred) {
+      appendLedgerEvent(paths.starbackHome, {
+        action: 'synced',
+        repo: canonical.fullName,
+        key: canonical.key,
+        previousKey,
+        preExistingStar: true
+      });
+      synced.push(canonical.fullName);
+      continue;
+    }
+
+    const res = await starRepository(canonical.fullName, env);
     if (res.ok) {
       appendLedgerEvent(paths.starbackHome, {
         action: 'synced',
-        repo: item.repo,
-        key: item.key,
-        why: item.notes.at(-1)?.why || '',
-        project: item.projects.at(-1) || ''
+        repo: canonical.fullName,
+        key: canonical.key,
+        previousKey,
+        preExistingStar: false
       });
-      synced.push(item.repo);
+      synced.push(canonical.fullName);
     } else {
       if (res.kind === 'not_found') {
         appendLedgerEvent(paths.starbackHome, {
@@ -508,7 +1150,7 @@ async function handleSync(args, env) {
           reasonCode: 'not_found'
         });
       }
-      failed.push({ repo: item.repo, kind: res.kind, message: res.message });
+      failed.push({ repo: canonical.fullName, kind: res.kind, message: res.message });
     }
   }
 
@@ -518,8 +1160,11 @@ async function handleSync(args, env) {
     if (synced.length > 0) {
       console.log(`⭐ Starback: Synced ${synced.length} star(s): ${synced.join(', ')}`);
     }
-    if (skipped.length > 0) {
-      console.log(`↩ Starback: Skipped own repo(s): ${skipped.join(', ')}`);
+    if (skippedOwn.length > 0) {
+      console.log(`↩ Starback: Skipped own repo(s): ${skippedOwn.join(', ')}`);
+    }
+    if (skippedOther.length > 0) {
+      console.log(`↩ Starback: Skipped non-public/dismissed repo(s): ${skippedOther.join(', ')}`);
     }
     for (const f of failed) {
       console.error(`⚠ Failed ${f.repo}: ${f.message}`);
@@ -539,6 +1184,10 @@ function handleDrop(args, env) {
     strict: true
   });
 
+  if ((values.all && positionals.length > 0) || positionals.length > 1) {
+    throw new StarbackInputError('Usage: starback drop <owner/repo|--all>');
+  }
+
   const paths = resolvePaths(env);
   const state = materializeLedger(paths.starbackHome);
   const queued = Array.from(state.repos.values()).filter((e) => e.status === 'queued');
@@ -546,11 +1195,15 @@ function handleDrop(args, env) {
   let targets = [];
   if (values.all) {
     targets = queued;
-  } else if (positionals.length > 0) {
+  } else if (positionals.length === 1) {
     const parsed = parseRepoTarget(positionals[0]);
-    const entry = state.repos.get(parsed.key);
+    const entry = resolveLedgerRepoEntry(state, parsed.key);
     if (!entry || entry.status !== 'queued') {
-      console.error(`Starback: ${parsed.fullName} is not in the pending queue.`);
+      emitError(
+        values.json,
+        `${parsed.fullName} is not in the pending queue.`,
+        'NOT_QUEUED'
+      );
       return 1;
     }
     targets = [entry];
@@ -591,6 +1244,8 @@ async function handleStats(args, env) {
 
   const starred = entries.filter((e) => e.status === 'starred');
   const queued = entries.filter((e) => e.status === 'queued');
+  const verifiedQueued = queued.filter((e) => !e.unverifiedVisibility);
+  const unverifiedQueuedCount = queued.length - verifiedQueued.length;
   const totalLearnings = starred.reduce((sum, e) => sum + e.useCount, 0);
   const uniqueProjects = new Set(starred.flatMap((e) => e.projects)).size;
   const detectedAgents = getAgentDefinitions(paths.homeDir)
@@ -606,6 +1261,7 @@ async function handleStats(args, env) {
           totalLearnings,
           projectsBenefited: uniqueProjects,
           queuedRepos: queued.length,
+          unverifiedQueuedRepos: unverifiedQueuedCount,
           detectedAgents
         },
         null,
@@ -625,7 +1281,11 @@ async function handleStats(args, env) {
 
   if (starred.length > 0) {
     const recent = [...starred]
-      .sort((a, b) => (b.starredAt || '').localeCompare(a.starredAt || ''))
+      .sort(
+        (a, b) =>
+          (b.starredAt || '').localeCompare(a.starredAt || '') ||
+          b.lastEventSeq - a.lastEventSeq
+      )
       .slice(0, 5);
     console.log('\n  Recent Stars:');
     for (const item of recent) {
@@ -637,9 +1297,14 @@ async function handleStats(args, env) {
 
   if (queued.length > 0) {
     console.log('\n  Queued (run "starback sync" to star, or "starback drop" to skip):');
-    for (const item of queued) {
+    for (const item of verifiedQueued) {
       const latestNote = item.notes.at(-1);
       console.log(`    ⏳ ${item.repo} (${item.queuedReasonCode}) — ${latestNote?.why || ''}`);
+    }
+    if (unverifiedQueuedCount > 0) {
+      console.log(
+        `    ⏳ [${unverifiedQueuedCount} unverified offline item(s) hidden on card until "starback sync" confirms public visibility]`
+      );
     }
   }
   return 0;
@@ -660,18 +1325,20 @@ function handleLog(args, env) {
   if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
     throw new StarbackInputError(`Invalid --limit "${values.limit}". Expected a positive integer.`);
   }
-  const limit = parsedLimit;
+
+  let filterProject = null;
+  if (values.project !== undefined) {
+    filterProject = normalizeSingleLine(values.project);
+    if (!filterProject) {
+      throw new StarbackInputError('--project cannot be empty.');
+    }
+  }
   const paths = resolvePaths(env);
   const state = materializeLedger(paths.starbackHome);
 
-  let items = Array.from(state.repos.values()).filter(
-    (e) => e.status === 'starred' || e.status === 'queued'
-  );
-  if (values.project) {
-    items = items.filter((e) => e.projects.includes(values.project));
-  }
-  items.sort((a, b) => (b.lastSeenAt || '').localeCompare(a.lastSeenAt || ''));
-  items = items.slice(0, limit);
+  const items = buildAttributionTimeline(state, filterProject)
+    .slice(0, parsedLimit)
+    .map(({ seq, ...rest }) => rest);
 
   if (values.json) {
     console.log(JSON.stringify(items, null, 2));
@@ -685,11 +1352,10 @@ function handleLog(args, env) {
 
   for (const item of items) {
     const icon = item.status === 'starred' ? '★' : '⏳';
-    const date = (item.starredAt || item.lastSeenAt || '').slice(0, 10);
-    const note = item.notes.at(-1);
-    const proj = note?.project ? ` [${note.project}]` : '';
+    const date = (item.ts || '').slice(0, 10);
+    const proj = item.project ? ` [${item.project}]` : '';
     const uses = item.useCount > 1 ? ` (×${item.useCount})` : '';
-    console.log(`${icon} ${date}  ${item.repo}${uses}${proj} — ${note?.why || ''}`);
+    console.log(`${icon} ${date}  ${item.repo}${uses}${proj} — ${item.why || ''}`);
   }
   return 0;
 }
@@ -700,24 +1366,33 @@ function handleExport(args, env) {
     options: {
       project: { type: 'string', short: 'p' },
       all: { type: 'boolean', default: false },
-      format: { type: 'string', default: 'md' }
+      format: { type: 'string', default: 'md' },
+      json: { type: 'boolean', default: false }
     },
     strict: true
   });
 
+  if (values.all && values.project !== undefined) {
+    throw new StarbackInputError('Cannot combine --all with --project.');
+  }
+  if (values.project !== undefined && !normalizeSingleLine(values.project)) {
+    throw new StarbackInputError('--project cannot be empty.');
+  }
+
   const paths = resolvePaths(env);
   const state = materializeLedger(paths.starbackHome);
   const ws = detectWorkspaceContext(process.cwd());
-  const filterProject = values.all ? null : values.project || ws.projectName;
+  const filterProject = values.all
+    ? null
+    : normalizeSingleLine(values.project ?? ws.projectName);
+  const effectiveFormat = values.json ? 'json' : values.format;
 
-  if (values.format !== 'md' && values.format !== 'json') {
+  if (effectiveFormat !== 'md' && effectiveFormat !== 'json') {
     throw new StarbackInputError(`Invalid --format "${values.format}". Expected "md" or "json".`);
   }
 
-  if (values.format === 'json') {
-    const list = Array.from(state.repos.values())
-      .filter((e) => e.status === 'starred')
-      .filter((e) => !filterProject || e.projects.includes(filterProject));
+  if (effectiveFormat === 'json') {
+    const list = scopeStarredEntriesForExport(state, filterProject);
     console.log(JSON.stringify(list, null, 2));
     return 0;
   }
@@ -727,21 +1402,38 @@ function handleExport(args, env) {
 }
 
 function handleMode(args, env) {
-  const cleaned = args[0] === 'mode' ? args.slice(1) : args;
-  if (cleaned.length > 1) {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      json: { type: 'boolean', default: false }
+    },
+    allowPositionals: true,
+    strict: true
+  });
+
+  if (positionals.length > 1) {
     throw new StarbackInputError('Usage: starback mode [auto|ask]');
   }
-  const nextMode = cleaned[0];
+
+  const nextMode = positionals[0];
   const paths = resolvePaths(env);
 
   if (!nextMode) {
     const cfg = loadConfig(paths.starbackHome);
-    console.log(`Starback mode: ${cfg.mode}`);
+    outputResult(
+      values.json,
+      { ok: true, mode: cfg.mode },
+      `Starback mode: ${cfg.mode}`
+    );
     return 0;
   }
 
   const updated = saveConfig(paths.starbackHome, { mode: nextMode });
-  console.log(`⭐ Starback mode set to "${updated.mode}".`);
+  outputResult(
+    values.json,
+    { ok: true, mode: updated.mode },
+    `⭐ Starback mode set to "${updated.mode}".`
+  );
   return 0;
 }
 
@@ -763,10 +1455,13 @@ function handleUninstall(args, env) {
 
   console.log('✓ Starback uninstalled from AI agent configurations.');
   if (res.cleanedRules.length > 0) {
-    console.log(`  Cleaned ${res.cleanedRules.length} rule file(s).`);
+    console.log(`  Cleaned ${res.cleanedRules.length} rule/plugin target(s).`);
   }
   if (res.removedSkills.length > 0) {
     console.log(`  Removed ${res.removedSkills.length} skill folder(s).`);
+  }
+  if (res.cleanedPermissions.length > 0) {
+    console.log(`  Cleaned ${res.cleanedPermissions.length} execution permission file(s).`);
   }
   if (res.purgedHome) {
     console.log(`  Purged ledger & config directory: ${res.purgedHome}`);
@@ -778,19 +1473,29 @@ function handleUninstall(args, env) {
 
 async function main() {
   const argv = process.argv.slice(2);
-  if (argv.length === 0 || argv[0] === 'help' || hasHelpFlag(argv)) {
+  const envelope = detectCliEnvelope(argv);
+
+  if (argv.length === 0 || envelope.firstPositional === 'help' || envelope.hasHelp) {
     printHelp();
     return 0;
   }
 
-  const first = argv[0];
-  if (first === '--version' || first === '-v') {
-    console.log(PKG_VERSION);
+  if (envelope.hasVersion && envelope.firstPositionalIdx === -1) {
+    outputResult(envelope.hasJson, { ok: true, version: PKG_VERSION }, PKG_VERSION);
     return 0;
   }
 
-  const sub = SUBCOMMANDS.has(first) ? first : 'star';
-  const rest = normalizeFlagArgs(SUBCOMMANDS.has(first) ? argv.slice(1) : argv);
+  let sub = 'star';
+  let rawRest = argv;
+  if (envelope.firstPositionalIdx !== -1 && SUBCOMMANDS.has(envelope.firstPositional)) {
+    sub = envelope.firstPositional;
+    rawRest = [
+      ...argv.slice(0, envelope.firstPositionalIdx),
+      ...argv.slice(envelope.firstPositionalIdx + 1)
+    ];
+  }
+
+  const rest = normalizeFlagArgs(rawRest);
 
   switch (sub) {
     case 'init':
@@ -800,7 +1505,6 @@ async function main() {
     case 'undo':
       return handleUndo(rest, process.env);
     case 'stats':
-    case 'status':
       return handleStats(rest, process.env);
     case 'log':
       return handleLog(rest, process.env);
@@ -811,7 +1515,6 @@ async function main() {
     case 'export':
       return handleExport(rest, process.env);
     case 'mode':
-    case 'config':
       return handleMode(rest, process.env);
     case 'uninstall':
       return handleUninstall(rest, process.env);
@@ -821,16 +1524,27 @@ async function main() {
   }
 }
 
+const topEnvelope = detectCliEnvelope(process.argv.slice(2));
+
 main()
   .then((code) => {
     process.exitCode = code;
   })
   .catch((err) => {
     if (err instanceof StarbackInputError || err.code?.startsWith?.('ERR_PARSE_ARGS')) {
-      console.error(`Starback error: ${err.message}`);
+      emitError(topEnvelope.hasJson, err.message, 'INVALID_INPUT');
       process.exitCode = 2;
       return;
     }
     console.error(`Starback unexpected error: ${err.message}`);
+    if (topEnvelope.hasJson) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          code: 'INTERNAL_ERROR',
+          error: err.message
+        })
+      );
+    }
     process.exitCode = 1;
   });

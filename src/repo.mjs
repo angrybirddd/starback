@@ -48,6 +48,22 @@ const RESERVED_GITHUB_OWNERS = new Set([
   'wiki'
 ]);
 
+const DIRECT_REPO_HOSTS = new Set([
+  'github.com',
+  'www.github.com',
+  'ssh.github.com',
+  'github.dev',
+  'www.github.dev',
+  'raw.githubusercontent.com',
+  'codeload.github.com'
+]);
+
+const SSH_SCP_HOSTS = new Set([
+  'github.com',
+  'www.github.com',
+  'ssh.github.com'
+]);
+
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
 
@@ -69,23 +85,37 @@ function cleanInput(raw) {
   return trimmed;
 }
 
+function splitSegments(pathname, originalInput) {
+  const cleanPath = pathname.split(/[?#]/)[0].replace(/^\/+|\/+$/g, '');
+  const parts = cleanPath.split('/').filter(Boolean);
+  if (parts.length < 2) {
+    throw new StarbackInputError(
+      `Could not extract "<owner>/<repo>" from "${originalInput}".`
+    );
+  }
+  return { owner: parts[0], rawName: parts[1] };
+}
+
 function extractOwnerAndName(input) {
-  // 1. gh:owner/repo shorthand
-  if (input.startsWith('gh:')) {
+  // 1. gh:owner/repo or github:owner/repo shorthands
+  if (/^gh:/i.test(input) && !/^gh:\/\//i.test(input)) {
     return splitSegments(input.slice(3), input);
   }
+  if (/^github:/i.test(input) && !/^github:\/\//i.test(input)) {
+    return splitSegments(input.slice(7), input);
+  }
 
-  // 2. git@github.com:owner/repo(.git)
-  const sshColonMatch = input.match(/^git@([^:]+):(.+)$/i);
+  // 2. SCP-style SSH: git@github.com:owner/repo(.git) or git@ssh.github.com:owner/repo(.git)
+  const sshColonMatch = input.match(/^(?:[A-Za-z0-9._-]+@)([^:/]+):(?![/])(.+)$/);
   if (sshColonMatch) {
     const host = sshColonMatch[1].toLowerCase();
-    if (host !== 'github.com' && host !== 'www.github.com') {
+    if (!SSH_SCP_HOSTS.has(host)) {
       throw new StarbackInputError(`Only GitHub repositories are supported (got host "${host}").`);
     }
     return splitSegments(sshColonMatch[2], input);
   }
 
-  // 3. Full URL with protocol (https://, http://, ssh://, git://, git+https://)
+  // 3. Full URL with protocol (https://, http://, ssh://, git://, git+https://, git+ssh://)
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) {
     const normalizedUrl = input.replace(/^git\+/i, '');
     let parsed;
@@ -98,33 +128,42 @@ function extractOwnerAndName(input) {
     if (host === 'gist.github.com') {
       throw new StarbackInputError('GitHub Gists cannot be starred via the repository Star API.');
     }
-    if (host === 'raw.githubusercontent.com') {
-      return splitSegments(parsed.pathname, input);
-    }
     if (host === 'api.github.com') {
       const cleanApiPath = parsed.pathname.replace(/^\/+/, '');
       if (cleanApiPath.startsWith('repos/')) {
         return splitSegments(cleanApiPath.slice('repos/'.length), input);
       }
-      throw new StarbackInputError(`Unsupported GitHub API URL (expected /repos/<owner>/<repo>): "${input}".`);
+      throw new StarbackInputError(
+        `Unsupported GitHub API URL (expected /repos/<owner>/<repo>): "${input}".`
+      );
     }
-    if (host !== 'github.com' && host !== 'www.github.com') {
+    if (!DIRECT_REPO_HOSTS.has(host)) {
       throw new StarbackInputError(`Only GitHub repositories are supported (got host "${host}").`);
     }
     return splitSegments(parsed.pathname, input);
   }
 
-  // 4. Host-prefixed without protocol: github.com/owner/repo/...
-  if (/^(?:www\.)?github\.com\//i.test(input)) {
-    const withoutHost = input.replace(/^(?:www\.)?github\.com\//i, '');
-    return splitSegments(withoutHost, input);
-  }
-  if (/^gist\.github\.com\//i.test(input)) {
-    throw new StarbackInputError('GitHub Gists cannot be starred via the repository Star API.');
-  }
-  if (/^[a-z0-9.-]+\.[a-z]{2,}\//i.test(input)) {
-    const host = input.split('/')[0];
-    throw new StarbackInputError(`Only GitHub repositories are supported (got host "${host}").`);
+  // 4. Host-prefixed without protocol: github.com/owner/repo, github.dev/owner/repo, raw.githubusercontent.com/...
+  const hostPrefixMatch = input.match(/^([a-z0-9.-]+\.[a-z]{2,})\/(.+)$/i);
+  if (hostPrefixMatch) {
+    const host = hostPrefixMatch[1].toLowerCase();
+    const restPath = hostPrefixMatch[2];
+    if (host === 'gist.github.com') {
+      throw new StarbackInputError('GitHub Gists cannot be starred via the repository Star API.');
+    }
+    if (host === 'api.github.com') {
+      const cleanApiPath = restPath.replace(/^\/+/, '');
+      if (cleanApiPath.startsWith('repos/')) {
+        return splitSegments(cleanApiPath.slice('repos/'.length), input);
+      }
+      throw new StarbackInputError(
+        `Unsupported GitHub API URL (expected /repos/<owner>/<repo>): "${input}".`
+      );
+    }
+    if (!DIRECT_REPO_HOSTS.has(host)) {
+      throw new StarbackInputError(`Only GitHub repositories are supported (got host "${host}").`);
+    }
+    return splitSegments(restPath, input);
   }
 
   // 5. Plain owner/repo
@@ -135,17 +174,6 @@ function extractOwnerAndName(input) {
     );
   }
   return { owner: segments[0], rawName: segments[1] };
-}
-
-function splitSegments(pathname, originalInput) {
-  const cleanPath = pathname.split(/[?#]/)[0].replace(/^\/+|\/+$/g, '');
-  const parts = cleanPath.split('/').filter(Boolean);
-  if (parts.length < 2) {
-    throw new StarbackInputError(
-      `Could not extract "<owner>/<repo>" from "${originalInput}".`
-    );
-  }
-  return { owner: parts[0], rawName: parts[1] };
 }
 
 export function parseRepoTarget(raw) {
@@ -175,19 +203,50 @@ export function parseRepoTarget(raw) {
   };
 }
 
-export function detectWorkspaceContext(cwd = process.cwd()) {
-  let projectName = path.basename(path.resolve(cwd)) || 'unknown-project';
-  const originRepoKeys = new Set();
-
+function resolveMainRepoProjectName(cwd) {
   try {
-    const topLevel = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    const commonDirRaw = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1500
     }).trim();
-    if (topLevel) {
-      projectName = path.basename(topLevel);
+    if (commonDirRaw) {
+      const resolvedCommon = path.resolve(cwd, commonDirRaw);
+      const base = path.basename(resolvedCommon);
+      if (base === '.git') {
+        const parentName = path.basename(path.dirname(resolvedCommon));
+        if (parentName) return parentName;
+      } else if (base) {
+        const stripped = base.replace(/\.git$/i, '');
+        if (stripped) return stripped;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  const topLevel = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 1500
+  }).trim();
+  if (topLevel) {
+    return path.basename(topLevel);
+  }
+  return null;
+}
+
+export function detectWorkspaceContext(cwd = process.cwd()) {
+  let projectName = path.basename(path.resolve(cwd)) || 'unknown-project';
+  const originRepoKeys = new Set();
+  const workspaceOwners = new Set();
+
+  try {
+    const gitProjectName = resolveMainRepoProjectName(cwd);
+    if (gitProjectName) {
+      projectName = gitProjectName;
     }
 
     const remoteOut = execFileSync('git', ['remote', '-v'], {
@@ -198,31 +257,16 @@ export function detectWorkspaceContext(cwd = process.cwd()) {
     });
 
     const lines = remoteOut.split(/\r?\n/).filter(Boolean);
-    const parsedByRemote = new Map();
     for (const line of lines) {
       const match = line.match(/^(\S+)\s+(\S+)/);
       if (!match) continue;
-      const [, remoteName, remoteUrl] = match;
+      const [, , remoteUrl] = match;
       try {
         const parsed = parseRepoTarget(remoteUrl);
-        if (!parsedByRemote.has(remoteName)) {
-          parsedByRemote.set(remoteName, new Set());
-        }
-        parsedByRemote.get(remoteName).add(parsed.key);
+        originRepoKeys.add(parsed.key);
+        workspaceOwners.add(parsed.owner.toLowerCase());
       } catch {
         // Non-GitHub remote; ignore.
-      }
-    }
-
-    if (parsedByRemote.has('origin')) {
-      for (const key of parsedByRemote.get('origin')) {
-        originRepoKeys.add(key);
-      }
-    } else if (parsedByRemote.size === 1) {
-      for (const set of parsedByRemote.values()) {
-        for (const key of set) {
-          originRepoKeys.add(key);
-        }
       }
     }
   } catch {
@@ -231,6 +275,7 @@ export function detectWorkspaceContext(cwd = process.cwd()) {
 
   return {
     projectName,
-    originRepoKeys
+    originRepoKeys,
+    workspaceOwners
   };
 }
